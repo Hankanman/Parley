@@ -5,19 +5,28 @@ Download and select one of these models:
 
 | Model | Download | Inference |
 | --- | --- | --- |
-| `parakeet-tdt-0.6b-v3` | ~2.4 GiB | NVIDIA CUDA, with CPU fallback |
+| `parakeet-tdt-0.6b-v3` | ~2.4 GiB | NVIDIA CUDA in the opt-in build; CPU otherwise |
 | `parakeet-tdt-0.6b-v3-int8` | ~640 MiB | CPU INT8 |
 
-CPU builds, including the standard CI AppImage, default to INT8. Linux CUDA
-builds default to FP32, which uses CUDA automatically when the shared ONNX
-Runtime can initialize it. The active engine status shows the actual device
-after loading.
+Standard builds (including GitHub CI and both standard AppImages) default to
+CPU INT8. A local opt-in Linux build defaults to FP32 on NVIDIA CUDA. This only
+changes Parakeet; Whisper and summary models still follow the chosen CPU or
+Vulkan build mode. The active engine status shows the device after loading.
 
 For a CUDA AppImage, set `PARLEY_ONNX_RUNTIME_DIR` to a directory with a
 CUDA-enabled ONNX Runtime that matches the version used by the locked
-sherpa-onnx release. Include `libonnxruntime.so`, its versioned library,
+sherpa-onnx release (ONNX Runtime 1.24.4 for sherpa-onnx 1.13.2). Include `libonnxruntime.so`, its versioned library,
 the CUDA and shared provider libraries, and their redistributable CUDA/cuDNN
-dependencies. Run `PARLEY_ONNX_RUNTIME_DIR=/path/to/runtime ./build.sh cuda`.
+dependencies. Use a matching CUDA/cuDNN build and a compatible NVIDIA driver; do not bundle
+the host driver. For example:
+
+```bash
+PARLEY_ONNX_RUNTIME_DIR=/path/to/runtime/lib ./build.sh vulkan
+```
+
+Use `./build.sh cpu` with the same environment variable if you do not need
+Vulkan Whisper or summaries. Both commands produce a separate
+`Parley-<version>-parakeet-cuda-x86_64.AppImage`.
 The package places these libraries together in `usr/lib` so ONNX Runtime
 can load its CUDA provider there. Standard AppImages retain their usual
 library layout.
@@ -29,9 +38,9 @@ support progress, cancellation, retries and deletion. Weights stay outside the
 AppImage under the app data directory at `models/parakeet/<model>/`.
 
 `PARLEY_PARAKEET_DEVICE=cpu` forces CPU for diagnostics; `cuda` requires CUDA
-for the FP32 model and returns an error instead of falling back. The default
-is `auto`. An INT8 model always uses CPU. CUDA registration failures fall back
-to CPU with a warning in auto mode. Allocation errors are reported without
+for the FP32 model and returns an error instead of falling back. The CUDA
+build defaults to strict CUDA for FP32; explicitly set `auto` to allow a CPU
+fallback with a warning. INT8 always uses CPU. Allocation errors are reported without
 changing the selected model. An exception-safe C++ boundary catches native
 load/decode exceptions before they cross the Rust FFI boundary.
 
@@ -77,13 +86,16 @@ LD_LIBRARY_PATH="$PWD/target/release" \
   target/release/examples/parakeet_pipeline_check /path/to/public-speech.wav
 ```
 
-To check CUDA with a compatible shared runtime, set `PARLEY_PARAKEET_DEVICE=cuda`
-and pass `parakeet-tdt-0.6b-v3` as the final argument. It exercises download/cancel/retry, checksums,
+To check CUDA with a compatible shared runtime, build the example with
+`--features parakeet-cuda`; put the matching runtime and CUDA/cuDNN library
+paths first in `LD_LIBRARY_PATH`. Set `PARLEY_PARAKEET_DEVICE=cuda`,
+set `PARLEY_PARAKEET_PROFILE` to a fresh absolute prefix such as
+`$PWD/target/parakeet-e2e/ort-cuda-run1`, and pass `parakeet-tdt-0.6b-v3` as the final argument. It exercises download/cancel/retry, checksums,
 previews, long audio, session sharing, busy guards, cancellation, live workers,
 import, retranscription and deletion. Verified fixtures are retained under
 `target/parakeet-e2e/verified-<model>/` after installed test weights are deleted.
 
 Set `PARLEY_PARAKEET_PROFILE` to an absolute prefix inside the isolated test
 directory to enable diagnostic ONNX Runtime profiles. CUDA node events in
-these JSON files verify execution on GPU; the GPU check also prints process
-VRAM allocations and rejects CPU fallback. Profiling is off by default.
+these JSON files verify execution on GPU; the GPU check fails if the profiles
+contain no CUDA node executions. Profiling is off by default.

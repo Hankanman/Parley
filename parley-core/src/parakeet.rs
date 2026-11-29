@@ -2,13 +2,13 @@
 //! transcription tasks; the weak registry releases weights after the last task.
 use crate::{
     events::{EventSinkExt, SharedEventSink},
-    utils::download::{DownloadGuard, DownloadRequest, download_file},
+    utils::download::{download_file, DownloadGuard, DownloadRequest},
     whisper_engine::{ModelInfo, ModelStatus},
 };
 use sha2::{Digest, Sha256};
 mod native;
 use native::Recognizer;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "parakeet-cuda"))]
 use ort::execution_providers::CUDAExecutionProvider;
 use std::{
     io::Read,
@@ -21,11 +21,8 @@ use tokio::sync::Mutex;
 pub const PROVIDER: &str = "localParakeet";
 pub const FP32_MODEL: &str = "parakeet-tdt-0.6b-v3";
 pub const CPU_MODEL: &str = "parakeet-tdt-0.6b-v3-int8";
-pub const DEFAULT_MODEL: &str = if cfg!(all(target_os = "linux", feature = "cuda")) {
-    FP32_MODEL
-} else {
-    CPU_MODEL
-};
+pub const CUDA_BUILD: bool = cfg!(all(target_os = "linux", feature = "parakeet-cuda"));
+pub const DEFAULT_MODEL: &str = if CUDA_BUILD { FP32_MODEL } else { CPU_MODEL };
 pub const MAX_SAMPLES: usize = 24 * 16_000;
 const CPU_SOURCE: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78";
 const CPU_FILES: &[(&str, u64, &str)] = &[
@@ -183,8 +180,10 @@ pub fn catalog() -> Vec<ModelInfo> {
             let bytes: u64 = model.files.iter().map(|f| f.1).sum();
             let device = if model.int8 {
                 "CPU INT8"
-            } else {
+            } else if CUDA_BUILD {
                 "CUDA / CPU FP32"
+            } else {
+                "CPU FP32"
             };
             ModelInfo {
                 name: model.name.into(),
@@ -212,7 +211,7 @@ pub fn catalog() -> Vec<ModelInfo> {
         })
         .collect()
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "parakeet-cuda"))]
 fn cuda_ready() -> Result<(), String> {
     // Look up the ORT library already linked by sherpa, including in AppImage.
     // Using the loaded object's path keeps the probe on the same runtime.
@@ -251,9 +250,9 @@ fn cuda_ready() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     Ok(())
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "parakeet-cuda")))]
 fn cuda_ready() -> Result<(), String> {
-    Err("Parakeet CUDA is only supported on Linux".into())
+    Err("Parakeet CUDA is not enabled in this build".into())
 }
 
 fn is_out_of_memory(error: &str) -> bool {
@@ -262,6 +261,22 @@ fn is_out_of_memory(error: &str) -> bool {
         || error.contains("failed to allocate")
         || error.contains("cudaerrormemoryallocation")
 }
+fn select_device(
+    requested: Option<&str>,
+    int8: bool,
+    cuda_build: bool,
+) -> Result<(bool, bool), String> {
+    match requested {
+        None if cuda_build && !int8 => Ok((true, true)),
+        None | Some("cpu") => Ok((false, false)),
+        Some("auto") => Ok((cuda_build && !int8, false)),
+        Some("cuda") if int8 => Err("Parakeet CUDA requires the FP32 model".into()),
+        Some("cuda") if !cuda_build => Err("Parakeet CUDA is not enabled in this build".into()),
+        Some("cuda") => Ok((true, true)),
+        Some(_) => Err("PARLEY_PARAKEET_DEVICE must be auto, cpu or cuda".into()),
+    }
+}
+
 pub async fn acquire(name: &str) -> Result<Arc<Engine>, String> {
     let model = spec(name)?;
     let mut registry = CURRENT.clone().lock_owned().await;
@@ -279,16 +294,10 @@ pub async fn acquire(name: &str) -> Result<Arc<Engine>, String> {
     tokio::task::spawn_blocking(move || {
         let _files = files;
         verify_sizes(&dir, model)?;
-        let requested = std::env::var("PARLEY_PARAKEET_DEVICE").unwrap_or_else(|_| "auto".into());
-        if !matches!(requested.as_str(), "auto" | "cpu" | "cuda") {
-            return Err("PARLEY_PARAKEET_DEVICE must be auto, cpu or cuda".into());
-        }
-        if model.int8 && requested == "cuda" {
-            return Err("Parakeet CUDA requires the FP32 model".into());
-        }
+        let requested = std::env::var("PARLEY_PARAKEET_DEVICE").ok();
+        let (use_cuda, strict_cuda) = select_device(requested.as_deref(), model.int8, CUDA_BUILD)?;
         let profile = std::env::var_os("PARLEY_PARAKEET_PROFILE").map(PathBuf::from);
         let mut device = "CPU";
-        let use_cuda = !model.int8 && requested != "cpu";
         // Even session-option registration may panic in ort if its API
         // cannot be loaded. Auto mode must still be able to use sherpa's CPU path.
         let ready = if use_cuda {
@@ -303,7 +312,7 @@ pub async fn acquire(name: &str) -> Result<Arc<Engine>, String> {
                     device = "CUDA";
                     r
                 }
-                Err(e) if is_out_of_memory(&e) || requested == "cuda" => {
+                Err(e) if is_out_of_memory(&e) || strict_cuda => {
                     return Err(format!("Parakeet CUDA failed: {e}"));
                 }
                 Err(e) => {
@@ -313,7 +322,7 @@ pub async fn acquire(name: &str) -> Result<Arc<Engine>, String> {
             }
         } else {
             if let Err(e) = ready {
-                if requested == "cuda" {
+                if strict_cuda {
                     return Err(format!("Parakeet CUDA unavailable: {e}"));
                 }
                 log::warn!("Parakeet CUDA unavailable ({e}); loading on CPU");
@@ -380,7 +389,8 @@ pub fn runtime_status() -> String {
     match CURRENT.try_lock() {
         Ok(registry) => match registry.upgrade() {
             Some(e) => format!("{} · {} · unloads after processing", e.name, e.device),
-            None => "CUDA or CPU · loads on demand · unloads after processing".into(),
+            None if CUDA_BUILD => "CUDA or CPU · loads on demand · unloads after processing".into(),
+            None => "CPU · loads on demand · unloads after processing".into(),
         },
         Err(_) => "Loading model…".into(),
     }
@@ -528,5 +538,39 @@ mod tests {
         assert!(verify_sizes(temp.path(), &spec).is_ok());
         std::fs::write(&f, b"ab").unwrap();
         assert!(verify_sizes(temp.path(), &spec).is_err());
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::select_device;
+
+    #[test]
+    fn standard_build_does_not_select_cuda() {
+        assert_eq!(select_device(None, true, false).unwrap(), (false, false));
+        assert_eq!(
+            select_device(Some("auto"), false, false).unwrap(),
+            (false, false)
+        );
+        assert!(select_device(Some("cuda"), false, false).is_err());
+    }
+
+    #[test]
+    fn cuda_build_prefers_strict_cuda_for_fp32_and_cpu_for_int8() {
+        assert_eq!(select_device(None, false, true).unwrap(), (true, true));
+        assert_eq!(
+            select_device(Some("cuda"), false, true).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            select_device(Some("auto"), false, true).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            select_device(Some("cpu"), false, true).unwrap(),
+            (false, false)
+        );
+        assert_eq!(select_device(None, true, true).unwrap(), (false, false));
+        assert!(select_device(Some("cuda"), true, true).is_err());
     }
 }

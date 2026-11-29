@@ -392,10 +392,12 @@ mod selection_tests {
         let (_, model) = resolve_selection(None, None, Some(crate::parakeet::PROVIDER))
             .await
             .unwrap();
-        #[cfg(all(target_os = "linux", feature = "cuda"))]
-        assert_eq!(model, crate::parakeet::FP32_MODEL);
-        #[cfg(not(all(target_os = "linux", feature = "cuda")))]
-        assert_eq!(model, crate::parakeet::CPU_MODEL);
+        let expected = if cfg!(all(target_os = "linux", feature = "parakeet-cuda")) {
+            crate::parakeet::FP32_MODEL
+        } else {
+            crate::parakeet::CPU_MODEL
+        };
+        assert_eq!(model, expected);
     }
 
     #[tokio::test]
@@ -429,11 +431,9 @@ mod selection_tests {
                 .unwrap(),
             ("localWhisper".into(), "small".into())
         );
-        assert!(
-            repo(&pool, crate::parakeet::PROVIDER, "unknown")
-                .await
-                .is_err()
-        );
+        assert!(repo(&pool, crate::parakeet::PROVIDER, "unknown")
+            .await
+            .is_err());
         sqlx::query("UPDATE transcript_settings SET model = ''")
             .execute(&pool)
             .await
@@ -468,15 +468,13 @@ mod selection_tests {
                 crate::parakeet::DEFAULT_MODEL.into()
             )
         );
-        assert!(
-            resolve_selection(
-                None,
-                Some(crate::parakeet::DEFAULT_MODEL),
-                Some("localWhisper")
-            )
-            .await
-            .is_err()
-        );
+        assert!(resolve_selection(
+            None,
+            Some(crate::parakeet::DEFAULT_MODEL),
+            Some("localWhisper")
+        )
+        .await
+        .is_err());
         assert_eq!(
             resolve_selection(None, Some(crate::parakeet::FP32_MODEL), None)
                 .await

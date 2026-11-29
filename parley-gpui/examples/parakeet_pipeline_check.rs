@@ -1,5 +1,5 @@
 //! End-to-end Parakeet check using public speech and isolated XDG directories.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use parley_core::{
     audio::{
         self,
@@ -12,8 +12,8 @@ use parley_core::{
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
 };
 #[derive(Default)]
@@ -58,6 +58,31 @@ async fn main() -> Result<()> {
         .map(String::as_str)
         .unwrap_or(parakeet::DEFAULT_MODEL);
     ensure!(parakeet::is_model(model), "Unknown model");
+    let profile = if std::env::var("PARLEY_PARAKEET_DEVICE").as_deref() == Ok("cuda") {
+        let prefix =
+            PathBuf::from(std::env::var_os("PARLEY_PARAKEET_PROFILE").ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Set PARLEY_PARAKEET_PROFILE to a fresh prefix under target/parakeet-e2e"
+                )
+            })?);
+        let parent = prefix
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Missing profile directory"))?;
+        ensure!(
+            prefix.is_absolute()
+                && parent
+                    .canonicalize()?
+                    .starts_with(data.parent().unwrap().canonicalize()?),
+            "Keep GPU profiles in isolated target/parakeet-e2e"
+        );
+        ensure!(
+            matching_profiles(&prefix)?.is_empty(),
+            "Use a fresh GPU profile prefix"
+        );
+        Some(prefix)
+    } else {
+        None
+    };
     let sink = Arc::new(Sink {
         model: model.into(),
         ..Default::default()
@@ -98,22 +123,10 @@ async fn main() -> Result<()> {
         TranscriptionEngine::Parakeet(e) => Arc::downgrade(e),
         _ => unreachable!(),
     };
-    if std::env::var("PARLEY_PARAKEET_DEVICE").as_deref() == Ok("cuda")
-        && model != parakeet::CPU_MODEL
-    {
+    if profile.is_some() {
         ensure!(
             weak.upgrade().unwrap().device == "CUDA",
             "GPU validation fell back to CPU"
-        );
-        let out = std::process::Command::new("nvidia-smi")
-            .args([
-                "--query-compute-apps=pid,used_gpu_memory",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()?;
-        println!(
-            "GPU allocations while model is loaded: {}",
-            String::from_utf8_lossy(&out.stdout)
         );
     }
     let reused = parakeet::acquire(model).await.map_err(anyhow::Error::msg)?;
@@ -180,6 +193,23 @@ async fn main() -> Result<()> {
         weak.upgrade().is_none() && !parakeet::is_busy(),
         "Recognizer leaked"
     );
+    if let Some(prefix) = profile {
+        let mut cuda_events = 0;
+        for file in matching_profiles(&prefix)? {
+            let events: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(file)?)?;
+            cuda_events += events
+                .iter()
+                .filter(|event| {
+                    event["cat"] == "Node" && event["args"]["provider"] == "CUDAExecutionProvider"
+                })
+                .count();
+        }
+        ensure!(
+            cuda_events > 0,
+            "No CUDA execution was recorded in ONNX Runtime profiles"
+        );
+        println!("ONNX Runtime GPU execution: {cuda_events} CUDA node events");
+    }
     println!("preview/long input/reuse/busy guard/release: OK");
     let cancel_engine = parakeet::acquire(model).await.map_err(anyhow::Error::msg)?;
     let cancel_weak = Arc::downgrade(&cancel_engine);
@@ -322,4 +352,24 @@ async fn main() -> Result<()> {
     println!("switch back/delete: OK");
     db.cleanup().await?;
     Ok(())
+}
+
+fn matching_profiles(prefix: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let directory = prefix.parent().expect("absolute prefix has a parent");
+    let stem = prefix
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("GPU profile prefix must end with a valid filename"))?;
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(stem) && name.ends_with(".json"))
+        {
+            matches.push(entry.path());
+        }
+    }
+    Ok(matches)
 }

@@ -7,7 +7,7 @@
 #   $1  DIST_DIR   staged dir: parley-gpui binary + .so files + llama-helper + parley-mcp
 #   $2  VERSION    version string for the output filename
 #   $3  OUT_DIR    directory the final .AppImage is written into
-#   $4  CUDA_ONNX_DIR    non-empty when dist contains a CUDA ONNX Runtime
+#   $4  CUDA_ONNX_DIR    non-empty only for an opt-in Parakeet CUDA build
 #
 # Env:
 #   NO_STRIP=1     passed through to linuxdeploy (Fedora 43+ SHT_RELR
@@ -85,13 +85,10 @@ export LD_LIBRARY_PATH="$DIST_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # own stdout is captured by build.sh as `APPIMAGE=$(...)` and must contain
 # only the final path echoed below, so redirect linuxdeploy's stdout to
 # stderr here.
-# CUDA builds: never bundle the NVIDIA *driver* libraries (libcuda.so.1,
-# libnvidia-*) — they must match the host's kernel driver, so a bundled copy
-# breaks on any machine with a different driver version. The CUDA *runtime*
-# libraries (libcudart, libcublas, libcublasLt) are redistributable and are
-# still bundled so the AppImage runs without the CUDA toolkit installed.
-# Vulkan builds: never bundle the Vulkan loader (libvulkan.so.1) either; the
-# system's loader is the one that knows the installed GPU drivers.
+# Never bundle GPU driver libraries (libcuda.so.1, libnvidia-*, which also
+# hold NVIDIA's Vulkan driver): they must match the host's kernel driver. Nor
+# the Vulkan loader (libvulkan.so.1): the system's loader is the one that
+# knows the installed GPU drivers.
 mkdir -p "$OUT_DIR"
 (
     cd "$OUT_DIR"
@@ -113,7 +110,9 @@ if [[ -z "$RAW_APPIMAGE" ]]; then
     echo "error: linuxdeploy did not produce an AppImage" >&2
     exit 1
 fi
-FINAL_APPIMAGE="$OUT_DIR/Parley-${VERSION}-x86_64.AppImage"
+VARIANT=""
+[[ -z "${4:-}" ]] || VARIANT="-parakeet-cuda"
+FINAL_APPIMAGE="$OUT_DIR/Parley-${VERSION}${VARIANT}-x86_64.AppImage"
 if [[ "$RAW_APPIMAGE" != "$FINAL_APPIMAGE" ]]; then
     mv "$RAW_APPIMAGE" "$FINAL_APPIMAGE"
 fi

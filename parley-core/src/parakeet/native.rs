@@ -1,7 +1,7 @@
 //! Small exception-safe boundary around sherpa-onnx's offline C API.
 use sherpa_onnx_sys as sys;
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{c_char, CStr, CString},
     path::Path,
     ptr::NonNull,
 };
