@@ -10,6 +10,7 @@
 #   ./build.sh --help
 #
 # Environment overrides (pre-set if you know better):
+#   PARLEY_ONNX_RUNTIME_DIR  Optional CUDA-enabled runtime for Parakeet only
 #   NO_STRIP            keep set to 1 on Fedora 43+ (linuxdeploy SHT_RELR incompatibility)
 #
 # Produces:
@@ -127,6 +128,17 @@ case "$MODE" in
         ;;
 esac
 
+CUDA_ONNX_DIR=""
+if [[ -n "${PARLEY_ONNX_RUNTIME_DIR:-}" ]]; then
+    CUDA_ONNX_DIR=$(realpath "${PARLEY_ONNX_RUNTIME_DIR}")
+    if [[ ! -f "$CUDA_ONNX_DIR/libonnxruntime.so" ||
+          ! -f "$CUDA_ONNX_DIR/libonnxruntime_providers_cuda.so" ||
+          ! -f "$CUDA_ONNX_DIR/libonnxruntime_providers_shared.so" ]]; then
+        echo "error: expected libonnxruntime.so and its CUDA/shared providers in $CUDA_ONNX_DIR" >&2
+        exit 1
+    fi
+fi
+
 echo "==> Build mode: $MODE"
 
 setup_sccache
@@ -135,11 +147,13 @@ setup_linux_build_env "$MODE"
 
 build_llama_helper "$MODE" >/dev/null
 
+GPUI_FEATURE_NAMES=()
+[[ "$MODE" != vulkan ]] || GPUI_FEATURE_NAMES+=(vulkan)
+[[ -z "$CUDA_ONNX_DIR" ]] || GPUI_FEATURE_NAMES+=(parakeet-cuda)
 GPUI_FEATURES=()
-case "$MODE" in
-    vulkan) GPUI_FEATURES=(--features vulkan) ;;
-    cpu)    ;;
-esac
+if (( ${#GPUI_FEATURE_NAMES[@]} )); then
+    GPUI_FEATURES=(--features "$(IFS=,; echo "${GPUI_FEATURE_NAMES[*]}")")
+fi
 
 echo "==> Building parley-gpui (${MODE}, release)"
 cargo build --release -p parley-gpui "${GPUI_FEATURES[@]}"
@@ -172,7 +186,18 @@ cp "$GPUI_BIN" "$DIST_DIR/parley"
 # target/release/ by sherpa-onnx-sys's build script (see parley-gpui's
 # $ORIGIN rpath in build.rs, which expects them next to the binary).
 shopt -s nullglob
-SO_FILES=("$ROOT"/target/release/*.so*)
+if [[ -n "$CUDA_ONNX_DIR" ]]; then
+    SO_FILES=("$ROOT"/target/release/libsherpa-onnx-*.so*)
+    for lib in "$CUDA_ONNX_DIR"/*.so*; do
+        # Drivers and the display loader must come from the host.
+        case "${lib##*/}" in
+            libcuda.so*|libnvidia-*|libvulkan.so*|libsherpa-onnx-*.so*) continue ;;
+        esac
+        SO_FILES+=("$lib")
+    done
+else
+    SO_FILES=("$ROOT"/target/release/*.so*)
+fi
 shopt -u nullglob
 if (( ${#SO_FILES[@]} == 0 )); then
     echo "error: no .so files found in target/release (expected libsherpa-onnx-c-api.so / libonnxruntime.so)" >&2
@@ -192,7 +217,7 @@ du -sh "$DIST_DIR"/* | sed 's/^/    /'
 # ----- package as an AppImage -----
 GPUI_VERSION=$("$ROOT/scripts/version.sh")
 echo "==> Packaging AppImage (version $GPUI_VERSION)"
-APPIMAGE=$("$ROOT/parley-gpui/packaging/linux/build-appimage.sh" "$DIST_DIR" "$GPUI_VERSION" "$ROOT")
+APPIMAGE=$("$ROOT/parley-gpui/packaging/linux/build-appimage.sh" "$DIST_DIR" "$GPUI_VERSION" "$ROOT" "$CUDA_ONNX_DIR")
 
 echo
 echo "==> Build succeeded"

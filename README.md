@@ -21,7 +21,7 @@ Parley records your meetings, transcribes them live and writes the summary, the 
 ## Features
 
 - **Records both sides of any call.** Microphone and system audio are captured straight from PipeWire, so it works with Meet, Zoom, Teams or anything else that makes sound, and no bot joins your meeting. The mic gets echo cancellation, noise suppression and automatic gain; the two sources are kept on separate channels.
-- **Live transcription on your device.** [Whisper](https://github.com/ggml-org/whisper.cpp) runs in-process, GPU-accelerated through Vulkan on NVIDIA, AMD and Intel, with a CPU fallback.
+- **Live transcription on your device.** [Whisper](https://github.com/ggml-org/whisper.cpp) runs in-process, GPU-accelerated through Vulkan on NVIDIA, AMD and Intel, with a CPU fallback. [Parakeet TDT v3](docs/parakeet.md) supports 25 languages, including Russian, and can use CPU or an opt-in NVIDIA CUDA runtime.
 - **Knows who said what.** On-device speaker diarization, plus voice profiles: name a voice once and it is recognised in later meetings.
 - **Summaries from templates.** Stand-ups, client calls, retros, project syncs and more, with key decisions, chapters and bookmarks.
 - **Ask across every meeting.** Plain-language questions over all your transcripts, with answers that cite the meeting and timestamp they came from.
