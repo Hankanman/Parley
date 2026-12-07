@@ -22,8 +22,10 @@ Assistants start `parley-mcp` themselves, so give them its full path (they don't
 **Claude Code:**
 
 ```bash
-claude mcp add parley -- /home/you/.local/bin/parley-mcp
+claude mcp add --scope user parley -- /home/you/.local/bin/parley-mcp
 ```
+
+`--scope user` makes Parley available in every folder. Without it, Claude Code only connects to Parley in the folder you ran the command in.
 
 **Claude Desktop:** add this to `~/.config/Claude/claude_desktop_config.json` and restart Claude Desktop:
 

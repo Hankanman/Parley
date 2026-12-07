@@ -130,9 +130,9 @@ fn install_bundled(cx: &mut App, view: &Entity<SettingsView>) {
 /// server resolves the same default on its own).
 fn claude_code_snippet(binary_path: &str, db_path: &str, db_is_default: bool) -> String {
     if db_is_default {
-        format!("claude mcp add parley -- {}", binary_path)
+        format!("claude mcp add --scope user parley -- {}", binary_path)
     } else {
-        format!("claude mcp add parley -- {} --db {}", binary_path, db_path)
+        format!("claude mcp add --scope user parley -- {} --db {}", binary_path, db_path)
     }
 }
 
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn claude_code_snippet_omits_db_flag_for_the_default_path() {
         let snippet = claude_code_snippet("/bin/parley-mcp", "/data/meeting_minutes.sqlite", true);
-        assert_eq!(snippet, "claude mcp add parley -- /bin/parley-mcp");
+        assert_eq!(snippet, "claude mcp add --scope user parley -- /bin/parley-mcp");
     }
 
     #[test]
@@ -194,7 +194,7 @@ mod tests {
         let snippet = claude_code_snippet("/bin/parley-mcp", "/custom/db.sqlite", false);
         assert_eq!(
             snippet,
-            "claude mcp add parley -- /bin/parley-mcp --db /custom/db.sqlite"
+            "claude mcp add --scope user parley -- /bin/parley-mcp --db /custom/db.sqlite"
         );
     }
 
