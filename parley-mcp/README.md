@@ -42,7 +42,7 @@ your shell's `PATH`.
 ### Claude Code
 
 ```bash
-claude mcp add parley -- /home/you/.local/bin/parley-mcp
+claude mcp add --scope user parley -- /home/you/.local/bin/parley-mcp
 ```
 
 Or add it to `.mcp.json` in a project:
