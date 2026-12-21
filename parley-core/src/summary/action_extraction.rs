@@ -82,20 +82,16 @@ Example output:
 
 /// One item as it comes off the model, before validation.
 ///
-/// Every field is `Option` + `#[serde(default)]` so a missing key and an
-/// explicit `null` both land as `None` — models produce both, and a `null` for
-/// a non-Option field would fail the whole array. `alias` covers the naming the
-/// model reaches for when it ignores the prompt's exact keys.
+/// Text is required. Optional fields may be missing or explicitly null.
 #[derive(Debug, Deserialize)]
 struct RawActionItem {
     #[serde(
-        default,
         alias = "task",
         alias = "action",
         alias = "item",
         alias = "description"
     )]
-    text: Option<String>,
+    text: String,
     #[serde(default, alias = "owner", alias = "responsible", alias = "who")]
     assignee: Option<String>,
     #[serde(
@@ -141,17 +137,23 @@ enum RawElement {
 pub(crate) fn parse_action_items(raw: &str) -> Option<Vec<NewActionItem>> {
     let cleaned = strip_code_fences(raw.trim());
 
-    // Whole response is valid JSON: either the array itself, or an object
-    // wrapping it under some key ({"action_items": [...]}, {"items": [...]}).
-    if let Ok(value) = serde_json::from_str::<Value>(&cleaned) {
-        if let Some(items) = elements_from_value(&value) {
-            return Some(normalize_elements(items));
+    let value = serde_json::from_str::<Value>(&cleaned).ok().or_else(|| {
+        // Allow surrounding prose, but never salvage an inner array from a broken wrapper.
+        let start = cleaned.find(['[', '{'])?;
+        Value::deserialize(&mut serde_json::Deserializer::from_str(&cleaned[start..])).ok()
+    })?;
+    let elements = elements_from_value(&value)?;
+
+    // Reject the whole response before filtering noise or applying the item cap.
+    for element in &elements {
+        let text = match element {
+            RawElement::Text(text) => text,
+            RawElement::Object(item) => &item.text,
+        };
+        if text.trim().is_empty() {
+            return None;
         }
     }
-
-    // Otherwise the array is embedded in prose ("Here are the items: [...]").
-    let slice = find_json_array(&cleaned)?;
-    let elements = serde_json::from_str::<Vec<RawElement>>(slice).ok()?;
     Some(normalize_elements(elements))
 }
 
@@ -189,44 +191,6 @@ fn strip_code_fences(text: &str) -> String {
     }
 }
 
-/// Locate the first complete top-level `[...]` span, tracking string literals
-/// and escapes so a bracket inside a task's text ("Review [draft] doc") doesn't
-/// end the scan early.
-fn find_json_array(text: &str) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let start = text.find('[')?;
-
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for i in start..bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            b'"' => in_string = true,
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&text[start..=i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Validate, clean and de-duplicate parsed elements into storable items.
 fn normalize_elements(elements: Vec<RawElement>) -> Vec<NewActionItem> {
     let mut out: Vec<NewActionItem> = Vec::new();
@@ -235,7 +199,7 @@ fn normalize_elements(elements: Vec<RawElement>) -> Vec<NewActionItem> {
     for element in elements {
         let (text, assignee, due_hint, quote) = match element {
             RawElement::Text(t) => (t, None, None, None),
-            RawElement::Object(o) => (o.text.unwrap_or_default(), o.assignee, o.due_hint, o.quote),
+            RawElement::Object(o) => (o.text, o.assignee, o.due_hint, o.quote),
         };
 
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -589,6 +553,22 @@ mod tests {
     #[test]
     fn malformed_json_array_returns_none() {
         assert!(parse_action_items(r#"[{"text": "unterminated"#).is_none());
+    }
+
+    #[test]
+    fn rejects_partial_lists_and_ambiguous_or_truncated_wrappers() {
+        for raw in [
+            r#"[{"text":"Send the notes"},{"assignee":"Ana"}]"#,
+            r#"[{"text":null}]"#,
+            r#"["  "]"#,
+            r#"{"notes":[],"items":["Book the room"]}"#,
+            r#"{"items":[]"#,
+            r#"Here are the results: {"notes":[],"items":["Book the room"]}"#,
+            r#"Here are the items: {"items":[]"#,
+            r#""No items []""#,
+        ] {
+            assert!(parse_action_items(raw).is_none(), "{raw}");
+        }
     }
 
     #[test]
