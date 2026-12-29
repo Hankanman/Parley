@@ -58,7 +58,10 @@ fn add_source_item(view: &Entity<SettingsView>) -> SettingItem {
         let url_for_click = url_input.clone();
         let label_for_click = label_input.clone();
 
-        h_flex()
+        let error = SettingsCache::global(cx).calendar_add_error.clone();
+        let danger = cx.theme().danger;
+
+        let row = h_flex()
             .w_full()
             .items_center()
             .gap_2()
@@ -80,7 +83,12 @@ fn add_source_item(view: &Entity<SettingsView>) -> SettingItem {
                         if label.trim().is_empty() { None } else { Some(label) },
                     );
                 },
-            ))
+            ));
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(row)
+            .children(error.map(|e| Label::new(e).text_color(danger).text_xs()))
             .into_any_element()
     })
     .keywords(["add calendar", "ics", "calendar source"])

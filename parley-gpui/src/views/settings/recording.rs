@@ -37,8 +37,9 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                         {
                             let view = view.clone();
                             move |val: SharedString, cx: &mut App| {
-                                set_recording(cx, &view, |prefs| {
-                                    prefs.preferred_mic_device = Some(val.to_string());
+                                set_recording(cx, &view, move |prefs| {
+                                    prefs.preferred_mic_device =
+                                        (val != "default").then(|| val.to_string());
                                 });
                             }
                         },
@@ -61,8 +62,9 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                         {
                             let view = view.clone();
                             move |val: SharedString, cx: &mut App| {
-                                set_recording(cx, &view, |prefs| {
-                                    prefs.preferred_system_device = Some(val.to_string());
+                                set_recording(cx, &view, move |prefs| {
+                                    prefs.preferred_system_device =
+                                        (val != "default").then(|| val.to_string());
                                 });
                             }
                         },
@@ -79,7 +81,7 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                     {
                         let view = view.clone();
                         move |val: bool, cx: &mut App| {
-                            set_recording(cx, &view, |prefs| prefs.auto_save = val);
+                            set_recording(cx, &view, move |prefs| prefs.auto_save = val);
                         }
                     },
                 )
@@ -123,7 +125,7 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                             let Some(mode) = MeetingAutoDetect::parse(val.as_ref()) else {
                                 return;
                             };
-                            set_recording(cx, &view, |prefs| prefs.meeting_autodetect = mode);
+                            set_recording(cx, &view, move |prefs| prefs.meeting_autodetect = mode);
                             crate::meeting_detect::apply_mode(cx, mode);
                         }
                     },
@@ -140,7 +142,7 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
                     {
                         let view = view.clone();
                         move |val: bool, cx: &mut App| {
-                            set_recording(cx, &view, |prefs| prefs.stop_when_call_ends = val);
+                            set_recording(cx, &view, move |prefs| prefs.stop_when_call_ends = val);
                         }
                     },
                 ),
@@ -165,20 +167,17 @@ fn device_options(cx: &App, mic: bool) -> Vec<(SharedString, SharedString)> {
     options
 }
 
-/// Mutate the cached `RecordingPreferences`, persist the whole struct, and
-/// redraw. `RecordingPreferences` is saved as one JSON blob (see
-/// `recording_preferences::save_recording_preferences`), so every field
-/// change round-trips the full struct rather than a single column.
+/// Apply `change` to the cached `RecordingPreferences` and to the stored ones,
+/// and redraw. The stored copy is changed in place rather than overwritten with
+/// the cache, which may predate a change made on another page.
 fn set_recording(
     cx: &mut App,
     view: &Entity<SettingsView>,
-    mutate: impl FnOnce(&mut parley_core::audio::recording_preferences::RecordingPreferences),
+    change: impl Fn(&mut parley_core::audio::recording_preferences::RecordingPreferences)
+        + Send
+        + 'static,
 ) {
-    let updated = {
-        let cache = cx.global_mut::<SettingsCache>();
-        mutate(&mut cache.recording);
-        cache.recording.clone()
-    };
-    super::state::save_recording(cx, updated);
+    change(&mut cx.global_mut::<SettingsCache>().recording);
+    super::state::save_recording(cx, change);
     let _ = view.update(cx, |_, cx| cx.notify());
 }

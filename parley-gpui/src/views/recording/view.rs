@@ -426,13 +426,16 @@ impl RecordingView {
         let io = AppServices::global(cx).io.clone();
         cx.spawn(async move |_this, cx| {
             let handle = io.spawn(async move {
-                let mut prefs = recording_preferences::load_recording_preferences(pool.clone())
-                    .await
-                    .unwrap_or_default();
-                prefs.preferred_mic_device = (mic_id != DEFAULT_DEVICE_ID).then_some(mic_id);
-                prefs.preferred_system_device =
-                    (system_id != DEFAULT_DEVICE_ID).then_some(system_id);
-                let _ = recording_preferences::save_recording_preferences(pool, &prefs).await;
+                let Some(pool) = pool else { return };
+                let saved = recording_preferences::update_recording_preferences(&pool, |prefs| {
+                    prefs.preferred_mic_device = (mic_id != DEFAULT_DEVICE_ID).then_some(mic_id);
+                    prefs.preferred_system_device =
+                        (system_id != DEFAULT_DEVICE_ID).then_some(system_id);
+                })
+                .await;
+                if let Err(e) = saved {
+                    log::warn!("recording: failed to save the device choice: {e}");
+                }
             });
             let _ = handle.await;
             let _ = cx.update(|_| {});
@@ -583,7 +586,7 @@ impl RecordingView {
             }
             "recording-error" => {
                 if let Some(message) = event.decode::<String>() {
-                    self.toast(NotificationType::Error, message);
+                    self.toast(cx, NotificationType::Error, message);
                 }
             }
             "transcription-error" => {
@@ -593,16 +596,16 @@ impl RecordingView {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "Transcription error".to_string());
-                self.toast(NotificationType::Error, message);
+                self.toast(cx, NotificationType::Error, message);
             }
             "transcription-warning" => {
                 if let Some(message) = event.decode::<String>() {
-                    self.toast(NotificationType::Warning, message);
+                    self.toast(cx, NotificationType::Warning, message);
                 }
             }
             "chunk-drop-warning" => {
                 if let Some(message) = event.decode::<String>() {
-                    self.toast(NotificationType::Warning, message);
+                    self.toast(cx, NotificationType::Warning, message);
                 }
             }
             "recording-stopped" => {
@@ -647,7 +650,7 @@ impl RecordingView {
                     if self.snapshot.meeting_id.as_deref().is_none_or(|id| id == meeting_id) {
                         self.session_bookmarks.push(bookmark.offset_seconds);
                         self.toast(
-                            NotificationType::Info,
+                            cx, NotificationType::Info,
                             format!(
                                 "Bookmarked {}",
                                 logic::format_elapsed(bookmark.offset_seconds.max(0.0) as u64)
@@ -669,7 +672,8 @@ impl RecordingView {
         }
     }
 
-    fn toast(&mut self, kind: NotificationType, message: String) {
+    fn toast(&mut self, cx: &mut Context<Self>, kind: NotificationType, message: String) {
+        cx.notify();
         self.pending_toasts.push((kind, message));
     }
 
@@ -839,7 +843,7 @@ impl RecordingView {
                         state.set_value(meeting_name.clone(), window, cx);
                     });
                     this.toast(
-                        NotificationType::Info,
+                        cx, NotificationType::Info,
                         format!(
                             "Linked to \"{}\" from your calendar",
                             event.summary.clone().unwrap_or_else(|| meeting_name.clone())
@@ -859,9 +863,9 @@ impl RecordingView {
             });
             let result = handle.await;
             if let Ok(Err(e)) = result {
-                let _ = this.update(cx, |this, _cx| {
+                let _ = this.update(cx, |this, cx| {
                     this.pending_calendar_link = None;
-                    this.toast(NotificationType::Error, format!("Failed to start recording: {e}"));
+                    this.toast(cx, NotificationType::Error, format!("Failed to start recording: {e}"));
                 });
                 return;
             }
@@ -908,8 +912,8 @@ impl RecordingView {
         cx.spawn(async move |this, cx| {
             let handle = io.spawn(async move { recording_service::pause_recording(&ctx).await });
             if let Ok(Err(e)) = handle.await {
-                let _ = this.update(cx, |this, _cx| {
-                    this.toast(NotificationType::Error, format!("Failed to pause: {e}"));
+                let _ = this.update(cx, |this, cx| {
+                    this.toast(cx, NotificationType::Error, format!("Failed to pause: {e}"));
                 });
             }
         })
@@ -923,8 +927,8 @@ impl RecordingView {
         cx.spawn(async move |this, cx| {
             let handle = io.spawn(async move { recording_service::resume_recording(&ctx).await });
             if let Ok(Err(e)) = handle.await {
-                let _ = this.update(cx, |this, _cx| {
-                    this.toast(NotificationType::Error, format!("Failed to resume: {e}"));
+                let _ = this.update(cx, |this, cx| {
+                    this.toast(cx, NotificationType::Error, format!("Failed to resume: {e}"));
                 });
             }
         })
@@ -943,8 +947,8 @@ impl RecordingView {
             let handle =
                 io.spawn(async move { recording_service::stop(ctx, RecordingArgs { save_path }).await });
             if let Ok(Err(e)) = handle.await {
-                let _ = this.update(cx, |this, _cx| {
-                    this.toast(NotificationType::Error, format!("Failed to stop recording: {e}"));
+                let _ = this.update(cx, |this, cx| {
+                    this.toast(cx, NotificationType::Error, format!("Failed to stop recording: {e}"));
                 });
             }
         })

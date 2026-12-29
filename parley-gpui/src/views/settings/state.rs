@@ -169,6 +169,8 @@ pub struct SettingsCache {
 
     pub calendar_sources: Vec<CalendarSourceRow>,
     pub calendar_busy: HashMap<String, bool>,
+    /// Why the last "Add" didn't work, shown under the URL field.
+    pub calendar_add_error: Option<String>,
 
     pub mcp_info: Option<McpServerInfo>,
 
@@ -473,17 +475,18 @@ pub fn load(view: Entity<SettingsView>, cx: &mut App) {
 }
 
 /// Persist `preferences` (recording tab) to SQLite. Fire-and-forget.
-pub fn save_recording(cx: &mut App, preferences: RecordingPreferences) {
-    let services = AppServices::global(cx);
-    let io = services.io.clone();
-    let pool = services.pool();
-    io.spawn(async move {
+pub fn save_recording(
+    cx: &mut App,
+    change: impl FnOnce(&mut RecordingPreferences) + Send + 'static,
+) {
+    let Some(pool) = AppServices::global(cx).pool() else {
+        log::warn!("settings: no DB pool yet, recording preferences not saved");
+        return;
+    };
+    Io::global(cx).spawn(async move {
         if let Err(e) =
-            parley_core::audio::recording_preferences::save_recording_preferences(
-                pool,
-                &preferences,
-            )
-            .await
+            parley_core::audio::recording_preferences::update_recording_preferences(&pool, change)
+                .await
         {
             log::warn!("settings: failed to save recording preferences: {}", e);
         }
@@ -496,7 +499,7 @@ pub fn save_transcript(cx: &mut App, provider: String, model: String) {
         log::warn!("settings: no DB pool yet, transcript config not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "transcript", async move {
         if let Err(e) = SettingsRepository::save_transcript_config(&pool, &provider, &model).await
         {
             log::warn!("settings: failed to save transcript config: {}", e);
@@ -516,7 +519,7 @@ pub fn save_summary(
         log::warn!("settings: no DB pool yet, model config not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "summary", async move {
         if let Err(e) = SettingsRepository::save_model_config(
             &pool,
             &provider,
@@ -544,6 +547,22 @@ fn save_key_debounced<F>(cx: &App, field: String, save: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    save_ordered(cx, field, Some(KEY_SAVE_DELAY), save);
+}
+
+/// Run `save` straight away, unless a newer save of `field` overtakes it, so
+/// the value left in the database is always the last one chosen.
+fn save_latest<F>(cx: &App, field: &str, save: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    save_ordered(cx, format!("setting:{field}"), None, save);
+}
+
+fn save_ordered<F>(cx: &App, field: String, delay: Option<std::time::Duration>, save: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let latest = |field: &str| {
         KEY_SAVES.lock().unwrap().as_ref().and_then(|m| m.get(field).copied())
     };
@@ -554,7 +573,9 @@ where
         .get_or_insert_default()
         .insert(field.clone(), ticket);
     Io::global(cx).spawn(async move {
-        tokio::time::sleep(KEY_SAVE_DELAY).await;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let _order = KEY_SAVE_ORDER.lock().await;
         if latest(&field) == Some(ticket) {
             save.await;
@@ -612,7 +633,7 @@ pub fn save_default_template(cx: &mut App, view: &Entity<SettingsView>, template
         log::warn!("settings: no DB pool yet, default template not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "default-template", async move {
         if let Err(e) =
             SettingsRepository::set_setting(&pool, KEY_DEFAULT_SUMMARY_TEMPLATE, &template_id)
                 .await
@@ -649,7 +670,7 @@ pub fn save_ui_field(
         log::warn!("settings: no DB pool yet, UI config not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "ui-config", async move {
         if let Err(e) = SettingsRepository::set_setting(&pool, KEY_UI_CONFIG, &updated).await {
             log::warn!("settings: failed to save UI config: {}", e);
         }
@@ -665,7 +686,7 @@ pub fn save_features(cx: &mut App, view: &Entity<SettingsView>, features: Featur
         log::warn!("settings: no DB pool yet, feature toggles not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "features", async move {
         if let Err(e) = SettingsRepository::set_setting(&pool, KEY_BETA_FEATURES, &features).await
         {
             log::warn!("settings: failed to save feature toggles: {}", e);
@@ -684,7 +705,7 @@ pub fn save_notifications(cx: &mut App, view: &Entity<SettingsView>, settings: N
         log::warn!("settings: no DB pool yet, notification settings not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "notifications", async move {
         if let Err(e) =
             SettingsRepository::set_setting(&pool, KEY_NOTIFICATION_SETTINGS, &settings).await
         {
@@ -701,7 +722,7 @@ pub fn save_theme_pref(cx: &mut App, mode: String) {
         log::warn!("settings: no DB pool yet, theme preference not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_latest(cx, "theme", async move {
         if let Err(e) = SettingsRepository::set_setting(&pool, KEY_THEME_PREFERENCE, &mode).await {
             log::warn!("settings: failed to save theme preference: {}", e);
         }
@@ -712,6 +733,7 @@ pub fn save_theme_pref(cx: &mut App, mode: String) {
 /// cache's `calendar_sources` list, so a new source shows its events (or
 /// its fetch error) straight away.
 pub fn calendar_add(cx: &mut App, view: Entity<SettingsView>, url: String, label: Option<String>) {
+    cx.global_mut::<SettingsCache>().calendar_add_error = None;
     let Some(pool) = AppServices::global(cx).pool() else {
         log::warn!("settings: no DB pool yet, calendar source not added");
         return;
@@ -742,8 +764,18 @@ pub fn calendar_add(cx: &mut App, view: Entity<SettingsView>, url: String, label
                 });
             });
             let _ = view.update(cx, |_, cx| cx.notify());
-        } else if let Ok(Err(e)) = result {
-            log::warn!("settings: failed to add calendar source: {}", e);
+        } else {
+            let message = match result {
+                Ok(Err(e)) => e,
+                Err(e) => e.to_string(),
+                Ok(Ok(_)) => return,
+            };
+            log::warn!("settings: failed to add calendar source: {}", message);
+            let _ = cx.update(|cx| {
+                cx.global_mut::<SettingsCache>().calendar_add_error =
+                    Some(format!("Couldn't add the calendar: {message}"));
+            });
+            let _ = view.update(cx, |_, cx| cx.notify());
         }
     })
     .detach();
@@ -797,15 +829,15 @@ pub fn calendar_refresh(cx: &mut App, view: Entity<SettingsView>, source_id: Str
             })
             .await;
 
-        if let Ok(Ok(sources)) = sources {
-            let _ = cx.update(|cx| {
-                cx.update_global::<SettingsCache, _>(|cache, _| {
+        let _ = cx.update(|cx| {
+            cx.update_global::<SettingsCache, _>(|cache, _| {
+                if let Ok(Ok(sources)) = sources {
                     cache.calendar_sources = sources;
-                    cache.calendar_busy.insert(source_id.clone(), false);
-                });
+                }
+                cache.calendar_busy.insert(source_id.clone(), false);
             });
-            let _ = view.update(cx, |_, cx| cx.notify());
-        }
+        });
+        let _ = view.update(cx, |_, cx| cx.notify());
     })
     .detach();
 }

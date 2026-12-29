@@ -173,11 +173,26 @@ pub async fn set_recordings_folder(pool: &sqlx::SqlitePool, folder: PathBuf) -> 
     ensure_recordings_directory(&folder)?;
     tempfile::tempfile_in(&folder)
         .map_err(|e| anyhow!("can't write to {}: {e}", folder.display()))?;
-    let mut prefs = load_recording_preferences(Some(pool.clone())).await?;
-    prefs.save_folder = folder.clone();
-    save_recording_preferences(Some(pool.clone()), &prefs).await?;
+    let new_folder = folder.clone();
+    update_recording_preferences(pool, move |prefs| prefs.save_folder = new_folder).await?;
     *RECORDINGS_FOLDER.write().unwrap() = Some(folder);
     Ok(())
+}
+
+/// Change some of the stored preferences and leave the rest as they are.
+///
+/// They're one JSON row edited from several places (Settings, the Recording
+/// page's device pickers, Storage), so always change them through here: saving
+/// a copy read earlier would undo whatever the others changed since.
+pub async fn update_recording_preferences(
+    pool: &sqlx::SqlitePool,
+    change: impl FnOnce(&mut RecordingPreferences),
+) -> Result<()> {
+    static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = UPDATE.lock().await;
+    let mut prefs = load_recording_preferences(Some(pool.clone())).await?;
+    change(&mut prefs);
+    save_recording_preferences(Some(pool.clone()), &prefs).await
 }
 
 /// Name of the default recordings folder before the Parley rename.

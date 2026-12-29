@@ -5,6 +5,7 @@ pub mod parser;
 pub mod repository;
 pub mod service;
 pub mod snapshot;
+mod windows_tz;
 
 use repository::CalendarRepository;
 use sqlx::SqlitePool;
