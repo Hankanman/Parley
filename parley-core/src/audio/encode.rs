@@ -114,6 +114,29 @@ fn finish_ffmpeg(
     Ok(())
 }
 
+/// Re-encode an audio file (WAV, FLAC) as AAC/MP4 with the settings
+/// recordings use, keeping its channels and sample rate.
+pub fn encode_file_to_aac(input: &Path, output: &Path) -> anyhow::Result<()> {
+    let ffmpeg_path =
+        find_ffmpeg_path().ok_or_else(|| anyhow::anyhow!("FFmpeg isn't installed"))?;
+    let result = Command::new(ffmpeg_path)
+        .args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", AAC_BITRATE])
+        .args(["-profile:a", "aac_low", "-movflags", "+faststart", "-f", "mp4", "-y"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()?;
+    if !result.status.success() {
+        return Err(anyhow::anyhow!(
+            "FFmpeg failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Encode a sequence of raw interleaved f32le PCM files (the recording's
 /// checkpoint format) into a single AAC/MP4, streaming file by file so a
 /// multi-hour recording is never held in memory.

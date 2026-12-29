@@ -19,7 +19,7 @@ use std::sync::Arc;
 use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
-use super::recording_preferences::get_default_recordings_folder;
+use super::recording_preferences::recordings_folder;
 
 /// Global flag to track if import is in progress
 pub static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -340,7 +340,7 @@ async fn run_import(
     }
 
     // Create meeting folder
-    let base_folder = get_default_recordings_folder();
+    let base_folder = recordings_folder();
     let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
 
     // Copy audio file to meeting folder

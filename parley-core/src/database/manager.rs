@@ -21,6 +21,11 @@ impl DatabaseManager {
             log::info!("Creating database at {}", db_path);
             Sqlite::create_database(db_path).await?;
         }
+        // SQLite gives the -wal and -shm files the database's own mode, but
+        // ones left by an earlier version may be wider.
+        for suffix in ["", "-wal", "-shm"] {
+            crate::paths::restrict_to_owner(Path::new(&format!("{db_path}{suffix}")));
+        }
 
         // #53: tuned connect options instead of the bare `SqlitePool::connect`
         // default (a single connection, journal_mode left at whatever the
@@ -37,6 +42,9 @@ impl DatabaseManager {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5))
+            // Zero deleted and overwritten content, so a removed transcript
+            // or API key doesn't linger in the file's free space.
+            .pragma("secure_delete", "ON")
             .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
@@ -57,6 +65,7 @@ impl DatabaseManager {
         if !app_data_dir.exists() {
             fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
         }
+        crate::paths::restrict_to_owner(&app_data_dir);
 
         let db_path = app_data_dir
             .join("meeting_minutes.sqlite")

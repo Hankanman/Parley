@@ -147,6 +147,8 @@ pub struct SettingsCache {
     /// never cached in memory once saved — only presence, so the field can
     /// render "configured"/"not set" without holding the plaintext key.
     pub api_key_present: HashMap<String, bool>,
+    /// As stored: `api_key` may be `parley_core::secrets::KEYRING_MARKER`,
+    /// which saving leaves as it is.
     pub custom_openai: Option<CustomOpenAIConfig>,
 
     /// (id, name, description) tuples from `summary::templates::list_templates`.
@@ -328,16 +330,13 @@ pub fn load(view: Entity<SettingsView>, cx: &mut App) {
 
                 if let Some(pool) = &pool {
                     for provider in API_KEY_PROVIDERS {
-                        let has_key = SettingsRepository::get_api_key(pool, provider)
+                        let has_key = SettingsRepository::has_api_key(pool, provider)
                             .await
-                            .ok()
-                            .flatten()
-                            .map(|k| !k.is_empty())
                             .unwrap_or(false);
                         api_key_present.insert(provider.to_string(), has_key);
                     }
 
-                    custom_openai = SettingsRepository::get_custom_openai_config(pool)
+                    custom_openai = SettingsRepository::get_stored_custom_openai_config(pool)
                         .await
                         .ok()
                         .flatten();
@@ -532,6 +531,37 @@ pub fn save_summary(
     });
 }
 
+/// Key fields save on every keystroke, and a save goes through the system
+/// keyring: wait for a pause in typing, and drop saves that a newer one has
+/// overtaken so they can't land out of order.
+const KEY_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+static KEY_SAVES: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+static KEY_SAVE_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Run `save` once `field` has been left alone for [`KEY_SAVE_DELAY`].
+fn save_key_debounced<F>(cx: &App, field: String, save: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let latest = |field: &str| {
+        KEY_SAVES.lock().unwrap().as_ref().and_then(|m| m.get(field).copied())
+    };
+    let ticket = latest(&field).unwrap_or(0) + 1;
+    KEY_SAVES
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(field.clone(), ticket);
+    Io::global(cx).spawn(async move {
+        tokio::time::sleep(KEY_SAVE_DELAY).await;
+        let _order = KEY_SAVE_ORDER.lock().await;
+        if latest(&field) == Some(ticket) {
+            save.await;
+        }
+    });
+}
+
 /// Save (or overwrite) the API key for `provider`, updating the in-memory
 /// "configured" flag immediately and persisting through
 /// `SettingsRepository::save_api_key`.
@@ -545,7 +575,7 @@ pub fn save_api_key(cx: &mut App, view: &Entity<SettingsView>, provider: String,
         log::warn!("settings: no DB pool yet, API key not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_key_debounced(cx, provider.clone(), async move {
         if api_key.is_empty() {
             if let Err(e) = SettingsRepository::delete_api_key(&pool, &provider).await {
                 log::warn!("settings: failed to clear API key for {}: {}", provider, e);
@@ -566,7 +596,7 @@ pub fn save_custom_openai(cx: &mut App, view: &Entity<SettingsView>, config: Cus
         log::warn!("settings: no DB pool yet, custom OpenAI config not saved");
         return;
     };
-    Io::global(cx).spawn(async move {
+    save_key_debounced(cx, "custom-openai".to_string(), async move {
         if let Err(e) = SettingsRepository::save_custom_openai_config(&pool, &config).await {
             log::warn!("settings: failed to save custom OpenAI config: {}", e);
         }

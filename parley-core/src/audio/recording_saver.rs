@@ -279,7 +279,7 @@ impl RecordingSaver {
         create_checkpoints: bool,
     ) -> Result<()> {
         // Load preferences to get base recordings folder
-        let base_folder = super::recording_preferences::get_default_recordings_folder();
+        let base_folder = super::recording_preferences::recordings_folder();
 
         // Create meeting folder structure (with or without .checkpoints/ subdirectory)
         let meeting_folder = create_meeting_folder(&base_folder, meeting_name, create_checkpoints)?;

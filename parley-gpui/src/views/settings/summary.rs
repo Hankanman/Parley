@@ -193,12 +193,14 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
 
     let mut key_items = Vec::new();
     for (id, label) in API_KEY_PROVIDERS {
-        key_items.push(api_key_item(&view, id, label));
+        key_items.push(api_key_item(&view, id, label, |cx, view, value| {
+            super::state::save_api_key(cx, view, id.to_string(), value)
+        }));
     }
     page = page.group(
         SettingGroup::new()
             .title("API keys")
-            .description("Stored locally in SQLite (plaintext). Leave blank to clear.")
+            .description("Kept in your system keyring (KWallet, GNOME Keyring), or in Parley's local database if there isn't one. Type and then empty a field to clear its key.")
             .items(key_items),
     );
 
@@ -349,11 +351,15 @@ fn set_summary(
     let _ = view.update(cx, |_, cx| cx.notify());
 }
 
-/// A masked API-key entry for `provider`. Saves on every change (same
-/// auto-save UX as every other field on this page); an empty value clears
-/// the stored key (`SettingsRepository::delete_api_key`, via
-/// `state::save_api_key`).
-fn api_key_item(view: &Entity<SettingsView>, provider: &'static str, label: &'static str) -> SettingItem {
+/// A masked API-key entry for `provider`. Passes every change to `save`
+/// (same auto-save UX as every other field on this page); an empty value
+/// clears the stored key. A saved key is never shown, only that there is one.
+fn api_key_item(
+    view: &Entity<SettingsView>,
+    provider: &'static str,
+    label: &'static str,
+    save: impl Fn(&mut App, &Entity<SettingsView>, String) + Copy + 'static,
+) -> SettingItem {
     let view = view.clone();
     SettingItem::new(
         label,
@@ -385,7 +391,7 @@ fn api_key_item(view: &Entity<SettingsView>, provider: &'static str, label: &'st
                         move |_, input, event: &InputEvent, cx| {
                             if matches!(event, InputEvent::Change) {
                                 let value = input.read(cx).value().to_string();
-                                super::state::save_api_key(cx, &view, provider.to_string(), value);
+                                save(cx, &view, value);
                             }
                         }
                     });
@@ -467,23 +473,9 @@ fn custom_openai_group(view: &Entity<SettingsView>) -> SettingGroup {
                     },
                 ),
             ),
-            SettingItem::new(
-                "API key",
-                SettingField::input(
-                    |cx: &App| SharedString::from(current(cx).api_key.unwrap_or_default()),
-                    {
-                        let view = view.clone();
-                        move |val: SharedString, cx: &mut App| {
-                            let text = val.to_string();
-                            set(cx, &view, |c| {
-                                c.api_key = if text.is_empty() { None } else { Some(text) };
-                            });
-                        }
-                    },
-                )
-                .default_value(SharedString::default()),
-            )
-            .description("Optional — leave blank if the server doesn't require one."),
+            api_key_item(&view, "custom-openai", "API key (optional)", |cx, view, value| {
+                set(cx, view, |c| c.api_key = (!value.is_empty()).then_some(value));
+            }),
         ])
 }
 

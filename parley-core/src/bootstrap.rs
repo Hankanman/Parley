@@ -76,6 +76,7 @@ pub async fn prepare_database() -> Result<database::setup::StartupOutcome, Strin
     // folder move), and must finish before anything reads those paths.
     if let database::setup::StartupOutcome::Initialized(db) = &outcome {
         audio::recording_preferences::migrate_legacy_recordings_folder(db.pool()).await;
+        audio::recording_preferences::init_recordings_folder(db.pool()).await;
     }
     Ok(outcome)
 }
@@ -109,6 +110,17 @@ pub fn spawn_background_init(
         tokio::spawn(async move {
             if let Err(e) = calendar::service::repair_dangling_links(&pool).await {
                 log::warn!("calendar link repair failed: {}", e);
+            }
+        });
+    }
+
+    // API keys saved in plain text by earlier versions. In the background:
+    // the keyring may ask to be unlocked.
+    if let Some(pool) = pool.clone() {
+        tokio::spawn(async move {
+            let store = crate::secrets::SecretStore::system();
+            if let Err(e) = crate::secrets::migrate_plaintext_keys(&pool, &store).await {
+                log::warn!("Moving API keys to the keyring failed: {e}");
             }
         });
     }

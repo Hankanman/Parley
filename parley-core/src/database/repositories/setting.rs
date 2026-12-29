@@ -1,4 +1,5 @@
 use crate::database::models::{Setting, TranscriptSetting};
+use crate::secrets::{self, SecretStore, CUSTOM_OPENAI_ACCOUNT, KEYRING_MARKER};
 use crate::summary::CustomOpenAIConfig;
 use sqlx::SqlitePool;
 
@@ -112,6 +113,8 @@ impl SettingsRepository {
         Ok(())
     }
 
+    /// Save a provider's key in the system keyring, or in the database if
+    /// there isn't one (see `crate::secrets`).
     pub async fn save_api_key(
         pool: &SqlitePool,
         provider: &str,
@@ -147,19 +150,59 @@ impl SettingsRepository {
             "#,
             api_key_column, api_key_column
         );
-        sqlx::query(&query).bind(api_key).execute(pool).await?;
+        let _guard = secrets::WRITE_LOCK.lock().await;
+        let stored = SecretStore::system()
+            .put_or_plaintext(&secrets::account("settings", api_key_column), api_key)
+            .await;
+        sqlx::query(&query).bind(stored).execute(pool).await?;
 
         Ok(())
+    }
+
+    /// Whether a key is saved for `provider`. Never touches the keyring, so
+    /// it can't trigger an unlock prompt.
+    pub async fn has_api_key(
+        pool: &SqlitePool,
+        provider: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        Ok(Self::stored_api_key(pool, provider)
+            .await?
+            .is_some_and(|(_, value)| !value.is_empty()))
     }
 
     pub async fn get_api_key(
         pool: &SqlitePool,
         provider: &str,
     ) -> std::result::Result<Option<String>, sqlx::Error> {
+        Self::get_api_key_from(pool, &SecretStore::system(), provider).await
+    }
+
+    pub(crate) async fn get_api_key_from(
+        pool: &SqlitePool,
+        store: &SecretStore,
+        provider: &str,
+    ) -> std::result::Result<Option<String>, sqlx::Error> {
+        match Self::stored_api_key(pool, provider).await? {
+            Some((account, value)) => store
+                .resolve(&account, Some(value))
+                .await
+                .map_err(sqlx::Error::Protocol),
+            None => Ok(None),
+        }
+    }
+
+    /// The keyring account and raw database value (a key or the keyring
+    /// marker) for `provider`.
+    async fn stored_api_key(
+        pool: &SqlitePool,
+        provider: &str,
+    ) -> std::result::Result<Option<(String, String)>, sqlx::Error> {
         // Custom OpenAI uses JSON config - extract API key from there
         if provider == "custom-openai" {
-            let config = Self::get_custom_openai_config(pool).await?;
-            return Ok(config.and_then(|c| c.api_key));
+            let config = Self::get_stored_custom_openai_config(pool).await?;
+            return Ok(config
+                .and_then(|c| c.api_key)
+                .map(|key| (CUSTOM_OPENAI_ACCOUNT.to_string(), key)));
         }
 
         let api_key_column = match provider {
@@ -180,8 +223,11 @@ impl SettingsRepository {
             "SELECT {} FROM settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
-        Ok(api_key)
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        Ok(stored
+            .flatten()
+            .map(|key| (secrets::account("settings", api_key_column), key)))
     }
 
     pub async fn get_transcript_config(
@@ -247,7 +293,14 @@ impl SettingsRepository {
             crate::config::DEFAULT_WHISPER_MODEL,
             api_key_column
         );
-        sqlx::query(&query).bind(api_key).execute(pool).await?;
+        let _guard = secrets::WRITE_LOCK.lock().await;
+        let stored = SecretStore::system()
+            .put_or_plaintext(
+                &secrets::account("transcript_settings", api_key_column),
+                api_key,
+            )
+            .await;
+        sqlx::query(&query).bind(stored).execute(pool).await?;
 
         Ok(())
     }
@@ -273,19 +326,33 @@ impl SettingsRepository {
             "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
-        Ok(api_key)
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        SecretStore::system()
+            .resolve(
+                &secrets::account("transcript_settings", api_key_column),
+                stored.flatten(),
+            )
+            .await
+            .map_err(sqlx::Error::Protocol)
     }
 
     pub async fn delete_api_key(
         pool: &SqlitePool,
         provider: &str,
     ) -> std::result::Result<(), sqlx::Error> {
+        let _guard = secrets::WRITE_LOCK.lock().await;
+        let in_keyring = Self::stored_api_key(pool, provider)
+            .await?
+            .filter(|(_, value)| value == KEYRING_MARKER)
+            .map(|(account, _)| account);
+
         // Custom OpenAI uses JSON config - clear the entire config
         if provider == "custom-openai" {
             sqlx::query("UPDATE settings SET customOpenAIConfig = NULL WHERE id = '1'")
                 .execute(pool)
                 .await?;
+            Self::forget_keyring_item(in_keyring).await;
             return Ok(());
         }
 
@@ -308,19 +375,46 @@ impl SettingsRepository {
             api_key_column
         );
         sqlx::query(&query).execute(pool).await?;
+        Self::forget_keyring_item(in_keyring).await;
 
         Ok(())
     }
 
+    /// Best effort: the database no longer refers to the item either way.
+    async fn forget_keyring_item(account: Option<String>) {
+        if let Some(account) = account {
+            if let Err(e) = SecretStore::system().delete(&account).await {
+                log::warn!("Couldn't remove {account} from the keyring: {e}");
+            }
+        }
+    }
+
     // ===== CUSTOM OPENAI CONFIG METHODS =====
 
-    /// Gets the custom OpenAI configuration from JSON
+    /// Gets the custom OpenAI configuration, with its API key read from the
+    /// keyring if that's where it is.
+    pub async fn get_custom_openai_config(
+        pool: &SqlitePool,
+    ) -> std::result::Result<Option<CustomOpenAIConfig>, sqlx::Error> {
+        let Some(mut config) = Self::get_stored_custom_openai_config(pool).await? else {
+            return Ok(None);
+        };
+        config.api_key = SecretStore::system()
+            .resolve(CUSTOM_OPENAI_ACCOUNT, config.api_key)
+            .await
+            .map_err(sqlx::Error::Protocol)?;
+        Ok(Some(config))
+    }
+
+    /// Gets the custom OpenAI configuration as stored: `api_key` may be
+    /// `secrets::KEYRING_MARKER`. For showing and editing the settings
+    /// without opening the keyring.
     ///
     /// # Returns
     /// * `Ok(Some(CustomOpenAIConfig))` - Config exists and is valid JSON
     /// * `Ok(None)` - No config stored
     /// * `Err(sqlx::Error)` - Database error
-    pub async fn get_custom_openai_config(
+    pub async fn get_stored_custom_openai_config(
         pool: &SqlitePool,
     ) -> std::result::Result<Option<CustomOpenAIConfig>, sqlx::Error> {
         use sqlx::Row;
@@ -370,8 +464,22 @@ impl SettingsRepository {
         pool: &SqlitePool,
         config: &CustomOpenAIConfig,
     ) -> std::result::Result<(), sqlx::Error> {
+        let _guard = secrets::WRITE_LOCK.lock().await;
+        let previous_key = Self::stored_api_key(pool, "custom-openai").await?;
+        let mut stored = config.clone();
+        stored.api_key = match config.api_key.as_deref() {
+            None | Some("") => None,
+            // Read with `get_stored_custom_openai_config` and unchanged.
+            Some(KEYRING_MARKER) => Some(KEYRING_MARKER.to_string()),
+            Some(key) => Some(
+                SecretStore::system()
+                    .put_or_plaintext(CUSTOM_OPENAI_ACCOUNT, key)
+                    .await,
+            ),
+        };
+
         // Serialize config to JSON
-        let config_json = serde_json::to_string(config).map_err(|e| {
+        let config_json = serde_json::to_string(&stored).map_err(|e| {
             sqlx::Error::Protocol(format!("Failed to serialize config to JSON: {}", e).into())
         })?;
 
@@ -391,6 +499,13 @@ impl SettingsRepository {
         .bind(config_json)
         .execute(pool)
         .await?;
+
+        if stored.api_key.is_none() {
+            let in_keyring = previous_key
+                .filter(|(_, value)| value == KEYRING_MARKER)
+                .map(|(account, _)| account);
+            Self::forget_keyring_item(in_keyring).await;
+        }
 
         Ok(())
     }

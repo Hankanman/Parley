@@ -17,6 +17,7 @@ mod model_utils;
 mod notifications;
 mod recording;
 mod state;
+mod storage;
 mod summary;
 mod templates;
 mod transcription;
@@ -128,6 +129,11 @@ impl SettingsView {
                         }
                     }
                 }
+                parley_core::storage::PROGRESS_EVENT => {
+                    if let Some(progress) = event.decode() {
+                        storage::on_progress(progress, cx);
+                    }
+                }
                 _ => {}
             }
         })
@@ -170,6 +176,7 @@ impl Render for SettingsView {
         let view = cx.entity();
         let pages = vec![
             recording::page(&view, cx),
+            storage::page(&view, cx),
             transcription::page(&view, cx),
             summary::page(&view, cx),
             templates::page(&self.template_manager),

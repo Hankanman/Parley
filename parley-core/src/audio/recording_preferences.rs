@@ -135,6 +135,51 @@ pub fn get_default_recordings_folder() -> PathBuf {
         .join("parley-recordings")
 }
 
+/// The folder chosen in Settings, once known. `None` until
+/// [`init_recordings_folder`] runs (first launch, tests).
+static RECORDINGS_FOLDER: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Where new recordings and imports go: the folder chosen in Settings, or
+/// the default one if that isn't set or can't be used right now (an
+/// unplugged drive, say).
+pub fn recordings_folder() -> PathBuf {
+    let chosen = RECORDINGS_FOLDER.read().unwrap().clone();
+    if let Some(folder) = chosen {
+        match ensure_recordings_directory(&folder) {
+            Ok(()) => return folder,
+            Err(e) => warn!(
+                "Recordings folder {} isn't usable ({e}); using the default",
+                folder.display()
+            ),
+        }
+    }
+    get_default_recordings_folder()
+}
+
+/// Load the chosen folder at startup.
+pub async fn init_recordings_folder(pool: &sqlx::SqlitePool) {
+    if let Ok(prefs) = load_recording_preferences(Some(pool.clone())).await {
+        *RECORDINGS_FOLDER.write().unwrap() = Some(prefs.save_folder);
+    }
+}
+
+/// Use `folder` for new recordings from now on, after checking that files
+/// can be created in it. Existing recordings stay where they are (see
+/// `storage::consolidate`).
+pub async fn set_recordings_folder(pool: &sqlx::SqlitePool, folder: PathBuf) -> Result<()> {
+    if !folder.is_absolute() {
+        return Err(anyhow!("{} isn't a full path", folder.display()));
+    }
+    ensure_recordings_directory(&folder)?;
+    tempfile::tempfile_in(&folder)
+        .map_err(|e| anyhow!("can't write to {}: {e}", folder.display()))?;
+    let mut prefs = load_recording_preferences(Some(pool.clone())).await?;
+    prefs.save_folder = folder.clone();
+    save_recording_preferences(Some(pool.clone()), &prefs).await?;
+    *RECORDINGS_FOLDER.write().unwrap() = Some(folder);
+    Ok(())
+}
+
 /// Name of the default recordings folder before the Parley rename.
 const LEGACY_RECORDINGS_FOLDER_NAME: &str = "meetily-recordings";
 

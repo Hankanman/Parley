@@ -77,8 +77,9 @@ fn list_checkpoint_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
                     .unwrap_or(false)
         })
         .collect();
-    // Names are zero-padded (`audio_chunk_000`), so lexical order is chunk order.
-    files.sort();
+    // Names are zero-padded to three digits, so past chunk 999 (8 h 20 min)
+    // the shorter name comes first.
+    files.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
     Ok(files)
 }
 
@@ -95,6 +96,47 @@ fn pcm_files_duration_secs(files: &[PathBuf], format: &CheckpointFormat) -> f64 
         bytes as f64 / bytes_per_second
     } else {
         0.0
+    }
+}
+
+/// The raw 30-second pieces still in a meeting folder.
+pub(crate) struct RawAudio {
+    pub dir: PathBuf,
+    /// Current format: PCM.
+    pub pcm: Vec<PathBuf>,
+    /// Older builds: one AAC file per piece.
+    pub legacy: Vec<PathBuf>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl RawAudio {
+    /// `None` if the folder has no raw pieces.
+    pub(crate) fn find(meeting_folder: &Path) -> Option<Self> {
+        let dir = meeting_folder.join(".checkpoints");
+        let pcm = list_checkpoint_files(&dir, CHECKPOINT_EXTENSION).ok()?;
+        let legacy = list_checkpoint_files(&dir, LEGACY_CHECKPOINT_EXTENSION).ok()?;
+        if pcm.is_empty() && legacy.is_empty() {
+            return None;
+        }
+        let (sample_rate, channels) = if pcm.is_empty() {
+            (48_000, 2)
+        } else {
+            let format = CheckpointFormat::read_or_default(&dir);
+            (format.sample_rate, format.channels)
+        };
+        Some(Self { dir, pcm, legacy, sample_rate, channels })
+    }
+
+    pub(crate) fn pcm_duration_secs(&self) -> f64 {
+        pcm_files_duration_secs(
+            &self.pcm,
+            &CheckpointFormat {
+                sample_rate: self.sample_rate,
+                channels: self.channels,
+                encoding: "f32le".to_string(),
+            },
+        )
     }
 }
 
