@@ -3,16 +3,24 @@
 //! normal app shell) and, once the shell is shown,
 //! runs interrupted-meeting recovery (`recovery.rs`).
 //!
-//! Three states:
+//! Four states:
 //! - `Loading` — briefly, while an existing database's onboarding status is
 //!   being read (only on a normal launch; a first launch skips straight to
 //!   `Onboarding` since there's no status to read yet).
 //! - `Onboarding` — a first launch, or a database that exists but never
 //!   finished onboarding (resumed at its persisted step).
 //! - `Shell` — the normal app.
+//! - `DatabaseError` — a database exists but couldn't be opened. Never treated
+//!   as a first launch: onboarding would write default settings over it.
 
-use gpui_kit::component::label::Label;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, StyledExt as _, h_flex, v_flex,
+    button::{Button, ButtonVariants as _},
+    label::Label,
+};
 use gpui_kit::*;
+use parley_core::bootstrap;
+use parley_core::database::setup::StartupOutcome;
 use parley_core::onboarding;
 
 use crate::app_state::AppServices;
@@ -24,6 +32,7 @@ enum State {
     Loading,
     Onboarding(Entity<OnboardingView>),
     Shell(Entity<AppShell>),
+    DatabaseError { message: String, retrying: bool },
 }
 
 pub struct RootView {
@@ -33,6 +42,12 @@ pub struct RootView {
 
 impl RootView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if let Some(message) = AppServices::global(cx).db_error() {
+            return Self {
+                state: State::DatabaseError { message, retrying: false },
+                _subscription: None,
+            };
+        }
         if !AppServices::global(cx).has_db() {
             // Genuine first launch: no database to check a status against —
             // go straight to onboarding, which creates one.
@@ -44,6 +59,50 @@ impl RootView {
             };
         }
 
+        Self::open_existing(window, cx);
+        Self {
+            state: State::Loading,
+            _subscription: None,
+        }
+    }
+
+    fn retry_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::DatabaseError { retrying, .. } = &mut self.state else {
+            return;
+        };
+        *retrying = true;
+        cx.notify();
+        let io = AppServices::global(cx).io.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = io
+                .spawn(bootstrap::prepare_database())
+                .await
+                .unwrap_or_else(|e| Err(format!("Opening the database failed: {e}")));
+            let _ = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(StartupOutcome::Initialized(db)) => {
+                        AppServices::global(cx).set_db(db);
+                        this.state = State::Loading;
+                        Self::open_existing(window, cx);
+                    }
+                    Ok(StartupOutcome::FirstLaunch) => {
+                        this.state = State::DatabaseError {
+                            message: "The database file is missing. Restart Parley to set it up again.".into(),
+                            retrying: false,
+                        };
+                    }
+                    Err(message) => {
+                        log::error!("Database retry failed: {message}");
+                        this.state = State::DatabaseError { message, retrying: false };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_existing(window: &mut Window, cx: &mut Context<Self>) {
         // A database already exists (normal launch): read its onboarding
         // status before deciding — an existing-but-incomplete status means a
         // previous run quit mid-onboarding, so resume it instead of opening
@@ -81,11 +140,49 @@ impl RootView {
             });
         })
         .detach();
+    }
 
-        Self {
-            state: State::Loading,
-            _subscription: None,
-        }
+    fn render_database_error(&self, message: &str, retrying: bool, cx: &mut Context<Self>) -> AnyElement {
+        let folder = parley_core::paths::app_data_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(520.))
+                    .gap_3()
+                    .child(Label::new("Parley couldn't open its database").text_lg().font_semibold())
+                    .child(Label::new(
+                        "Your meetings haven't been changed. Another program may be using the file, \
+                         or the disk may be full.",
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{message}\n\nData folder: {folder}")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("db-retry")
+                                    .primary()
+                                    .label(if retrying { "Trying…" } else { "Try again" })
+                                    .disabled(retrying)
+                                    .on_click(cx.listener(|this, _, window, cx| this.retry_database(window, cx))),
+                            )
+                            .child(
+                                Button::new("db-quit")
+                                    .label("Quit")
+                                    .on_click(|_, _, cx| crate::request_quit(cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn subscribe_onboarding(
@@ -109,7 +206,7 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.state {
             State::Loading => div()
                 .size_full()
@@ -120,6 +217,9 @@ impl Render for RootView {
                 .into_any_element(),
             State::Onboarding(view) => view.clone().into_any_element(),
             State::Shell(view) => view.clone().into_any_element(),
+            State::DatabaseError { message, retrying } => {
+                self.render_database_error(message, *retrying, cx)
+            }
         };
         // Since gpui-kit 0.8, `Root` mounts the sheet, dialog and
         // notification layers itself (as root plugins).

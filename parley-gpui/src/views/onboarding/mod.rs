@@ -164,7 +164,13 @@ impl OnboardingView {
                 .spawn(async move {
                     let db = DatabaseManager::new_default().await?;
                     let pool = db.pool().clone();
-                    if let Err(e) = SettingsRepository::save_model_config(
+                    // Defaults only where nothing is configured yet.
+                    let has_model = !matches!(SettingsRepository::get_model_config(&pool).await, Ok(None));
+                    let has_transcript =
+                        !matches!(SettingsRepository::get_transcript_config(&pool).await, Ok(None));
+                    if has_model {
+                        log::info!("Onboarding: keeping the existing summary model settings");
+                    } else if let Err(e) = SettingsRepository::save_model_config(
                         &pool,
                         "builtin-ai",
                         "gemma3:1b",
@@ -175,7 +181,9 @@ impl OnboardingView {
                     {
                         log::error!("Failed to set default summary model config: {}", e);
                     }
-                    if let Err(e) = SettingsRepository::save_transcript_config(
+                    if has_transcript {
+                        log::info!("Onboarding: keeping the existing transcription settings");
+                    } else if let Err(e) = SettingsRepository::save_transcript_config(
                         &pool,
                         "localWhisper",
                         DEFAULT_WHISPER_MODEL,
