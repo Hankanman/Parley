@@ -147,7 +147,7 @@ fn watch_once(tx: &Sender<WatchEvent>, stop: &Arc<AtomicBool>, own_pid: u32) -> 
                     let listener = node
                         .add_listener_local()
                         .info(move |info| {
-                            let Some(node_props) = info.props() else {
+                            let Some(node_props) = changed_properties(info) else {
                                 return;
                             };
                             let mut merged = dict_to_map(node_props);
@@ -222,6 +222,14 @@ fn fill_binary_from_proc(props: &mut HashMap<String, String>) {
             props.insert("application.process.binary".into(), comm.to_string());
         }
     }
+}
+
+fn changed_properties(info: &pw::node::NodeInfoRef) -> Option<&pw::spa::utils::dict::DictRef> {
+    // PipeWire can send an empty dictionary for state or parameter updates.
+    if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+        return None;
+    }
+    info.props()
 }
 
 fn dict_to_map(dict: &pw::spa::utils::dict::DictRef) -> HashMap<String, String> {
@@ -301,7 +309,7 @@ fn list_capture_streams(out: Sender<(u32, HashMap<String, String>)>) -> Result<(
                     let listener = node
                         .add_listener_local()
                         .info(move |info| {
-                            let Some(node_props) = info.props() else {
+                            let Some(node_props) = changed_properties(info) else {
                                 return;
                             };
                             let mut merged = dict_to_map(node_props);
