@@ -68,6 +68,10 @@ pub struct ContinuousVadProcessor {
 /// unboundedly if silence never arrives.
 const MAX_PARTIAL_SAMPLES: usize = 30 * 16_000;
 
+/// Audio kept from before speech is detected (0.5 s at 16 kHz), so the
+/// preview doesn't clip the first word.
+const PARTIAL_LEAD_IN_SAMPLES: usize = 8_000;
+
 const VAD_SAMPLE_RATE: i32 = 16_000;
 
 /// silero-vad's window: 512 samples = 32 ms at 16 kHz. Also the most audio
@@ -255,6 +259,15 @@ impl ContinuousVadProcessor {
         // bounded by MAX_PARTIAL_SAMPLES.
         if self.current_utterance_16k.len() < MAX_PARTIAL_SAMPLES {
             self.current_utterance_16k.extend_from_slice(samples_16k);
+        }
+        // Between utterances keep only a short lead-in, or half a minute of
+        // silence would fill the buffer and blank the next preview.
+        if !self.detector.detected() {
+            let excess = self
+                .current_utterance_16k
+                .len()
+                .saturating_sub(PARTIAL_LEAD_IN_SAMPLES);
+            self.current_utterance_16k.drain(..excess);
         }
     }
 

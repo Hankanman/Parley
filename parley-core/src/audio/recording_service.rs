@@ -177,6 +177,22 @@ pub fn is_stop_in_progress() -> bool {
     STOP_IN_PROGRESS.load(Ordering::SeqCst)
 }
 
+/// Wait until no start is running, or `limit` passes. A stop that ran
+/// alongside a start would miss the transcription task it is about to create.
+pub async fn wait_for_start(limit: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while START_IN_PROGRESS.load(Ordering::SeqCst) && started.elapsed() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until the stop in progress, if any, has saved everything.
+pub async fn wait_for_stop() {
+    while is_stop_in_progress() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Move the canonical recording-state machine (`audio::recording_phase`) to
 /// `phase` and broadcast the resulting snapshot as `recording-state`,
 /// merging in the live duration/queue-depth data this module owns
@@ -600,6 +616,21 @@ pub async fn start(
         spawn_fatal_error_stop(ctx_for_error.clone(), &runtime_handle, error);
     });
 
+    // One source gone, the other still recording: say so while there's still
+    // a meeting to fix it in.
+    let sink_for_lost = ctx.sink.clone();
+    manager.set_source_lost_callback(move |source| {
+        let message = match source {
+            super::recording_state::DeviceType::Microphone => {
+                "The microphone stopped working. Parley is still recording system audio, but not your voice."
+            }
+            super::recording_state::DeviceType::System => {
+                "System audio isn't being captured. Parley is still recording your microphone, but not the other people on the call."
+            }
+        };
+        let _ = sink_for_lost.emit_event("recording-error", message);
+    });
+
     // Start recording with resolved devices
     let transcription_receiver = match manager
         .start_recording(
@@ -700,7 +731,10 @@ pub async fn start(
     // Initialize the speaker diarizer for this session if the model is on disk.
     // Failure is non-fatal: recording proceeds with the "Speaker" placeholder.
     match (hooks.init_speaker_diarizer)().await {
-        Ok(true) => info!("🗣️ Speaker diarization enabled for this session"),
+        Ok(true) => {
+            crate::speaker_diarization::bind_current_diarizer(&meeting_id);
+            info!("🗣️ Speaker diarization enabled for this session")
+        }
         Ok(false) => info!("🗣️ Speaker diarization disabled (model not downloaded)"),
         Err(e) => warn!("Speaker diarizer init failed: {}", e),
     }
@@ -752,7 +786,8 @@ pub async fn start(
     } else {
         "Recording started with custom devices and parallel processing"
     };
-    ctx.sink.emit_event(
+    // The recording is running by now, so a failed event mustn't fail it.
+    let _ = ctx.sink.emit_event(
         "recording-started",
         &serde_json::json!({
             "message": message,
@@ -760,7 +795,7 @@ pub async fn start(
             "workers": 3,
             "meeting_id": meeting_id
         }),
-    )?;
+    );
 
     // The canonical `recording-state` emit below drives the shell's tray
     // refresh (see `recording_commands.rs`'s `TrayRefreshingSink`) — no
@@ -777,6 +812,8 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     info!(
         "🛑 Starting optimized recording shutdown - ensuring ALL transcript chunks are preserved"
     );
+
+    wait_for_start(std::time::Duration::from_secs(30)).await;
 
     // "Nothing to stop" is decided by whether a manager is actually present
     // (and no stop is already draining one) — NOT by `is_recording()`.
@@ -1089,6 +1126,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     );
 
     // Perform final cleanup with the manager if available
+    let mut save_failed = false;
     let (meeting_folder, meeting_name, final_audio_path, final_duration_seconds) =
         if let Some(mut manager) = manager_for_cleanup {
             info!("🧹 Performing final cleanup and saving recording data");
@@ -1113,6 +1151,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
                         e
                     );
                     // Don't fail shutdown - transcripts are already preserved
+                    save_failed = true;
                     (None, None)
                 }
                 Err(_) => {
@@ -1120,6 +1159,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
                         "⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown"
                     );
                     // Don't fail shutdown - transcripts are already preserved
+                    save_failed = true;
                     (None, None)
                 }
             };
@@ -1148,9 +1188,19 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     info!("   meeting_name: {:?}", meeting_name_str);
     info!("   meeting_id: {:?}", meeting_id_for_stop);
 
+    // Not "completed" when the save failed: "interrupted" is what makes the
+    // next launch offer to rebuild the audio from its raw pieces.
+    let interrupted = was_fatal_error || save_failed;
+    if save_failed {
+        let _ = ctx.sink.emit_event(
+            "recording-error",
+            "Parley couldn't finish saving this recording's audio. The transcript is kept, and Parley will offer to recover the audio next time it starts.",
+        );
+    }
+
     if let Some(mid) = &meeting_id_for_stop {
         if let Some(pool) = ctx.pool.clone() {
-            let result = if was_fatal_error {
+            let result = if interrupted {
                 MeetingsRepository::mark_meeting_interrupted(&pool, mid)
                     .await
                     .map(|_| ())
@@ -1168,7 +1218,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
                 Ok(_) => info!(
                     "DB: meeting {} row finalised ({})",
                     mid,
-                    if was_fatal_error {
+                    if interrupted {
                         "interrupted"
                     } else {
                         "completed"
@@ -1215,7 +1265,9 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
 
     // The recording view may be closed to the tray when the meeting ends.
     if let (Some(id), Some(folder)) = (meeting_id_for_stop, folder_path_str) {
-        tokio::spawn(post_meeting_refine(ctx, id, folder));
+        if !save_failed {
+            tokio::spawn(post_meeting_refine(ctx, id, folder));
+        }
     }
 
     stopped?;

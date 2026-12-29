@@ -95,6 +95,8 @@ impl RecordingManager {
 
         // Start recording state first
         self.state.start_recording()?;
+        self.state
+            .set_active_sources(microphone_device.is_some(), system_device.is_some());
 
         // Device names, used only for logging in the pipeline.
         let mic_name = microphone_device
@@ -257,7 +259,8 @@ impl RecordingManager {
     }
 
     /// Save recording after transcription is complete. Returns the final
-    /// audio file path (`None` if auto-save was disabled or saving failed)
+    /// audio file path (`None` if auto-save was disabled; `Err` if saving
+    /// failed, in which case the raw pieces are still in the meeting folder)
     /// and the active recording duration used to save it, so the caller can
     /// finalise the meeting's database row (issue #57 slice 2) without
     /// re-deriving either value.
@@ -290,8 +293,7 @@ impl RecordingManager {
             }
             Err(e) => {
                 error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
-                None
+                return Err(anyhow::anyhow!(e));
             }
         };
 
@@ -410,6 +412,14 @@ impl RecordingManager {
         F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static,
     {
         self.state.set_error_callback(callback);
+    }
+
+    /// Set callback for one source being lost while the other carries on.
+    pub fn set_source_lost_callback<F>(&self, callback: F)
+    where
+        F: Fn(super::recording_state::DeviceType) + Send + Sync + 'static,
+    {
+        self.state.set_source_lost_callback(callback);
     }
 
     /// Check if there's a fatal error

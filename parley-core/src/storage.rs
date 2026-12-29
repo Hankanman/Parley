@@ -227,6 +227,16 @@ impl Drop for JobGuard {
     }
 }
 
+/// Refuse work on a meeting's audio while a storage job may be moving or
+/// replacing it. Call after raising your own "in progress" flag: the job
+/// checks those before each recording, so one of the two always sees the other.
+pub fn ensure_no_job() -> Result<()> {
+    if !cfg!(test) && JOB_RUNNING.load(Ordering::SeqCst) {
+        bail!("Parley is reorganising recordings. Try again when the job in Settings → Storage has finished.");
+    }
+    Ok(())
+}
+
 /// Anything that may be reading or writing recordings right now.
 async fn ensure_idle() -> Result<()> {
     if cfg!(test) {

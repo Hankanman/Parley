@@ -56,6 +56,8 @@ pub enum AudioError {
     PermissionDenied,
     BufferOverflow,
     SampleRateUnsupported,
+    /// Every capture stream of the recording has stopped delivering.
+    AllStreamsLost,
 }
 
 impl AudioError {
@@ -73,6 +75,7 @@ impl AudioError {
             AudioError::PermissionDenied => false,
             AudioError::BufferOverflow => true,
             AudioError::SampleRateUnsupported => false,
+            AudioError::AllStreamsLost => false,
         }
     }
 
@@ -89,8 +92,19 @@ impl AudioError {
             AudioError::PermissionDenied => "Microphone permission denied",
             AudioError::BufferOverflow => "Audio buffer overflow",
             AudioError::SampleRateUnsupported => "Audio sample rate not supported",
+            AudioError::AllStreamsLost => {
+                "Recording stopped: the microphone and system audio are no longer available"
+            }
         }
     }
+}
+
+/// Which capture streams are still delivering. Shared with the pipeline, so
+/// it stops waiting for a source that has gone.
+#[derive(Default)]
+pub struct ActiveSources {
+    pub mic: AtomicBool,
+    pub system: AtomicBool,
 }
 
 /// Unified state management for audio recording
@@ -118,6 +132,9 @@ pub struct RecordingState {
     /// that the session ended in error rather than a clean user stop, and
     /// makes sure the callback fires exactly once.
     errored: AtomicBool,
+    /// Called when one source is lost but the recording carries on.
+    source_lost_callback: Mutex<Option<Box<dyn Fn(DeviceType) + Send + Sync>>>,
+    active_sources: Arc<ActiveSources>,
 
     // Recording start time for accurate timestamps
     recording_start: Mutex<Option<Instant>>,
@@ -139,6 +156,8 @@ impl RecordingState {
             last_error: Mutex::new(None),
             error_callback: Mutex::new(None),
             errored: AtomicBool::new(false),
+            source_lost_callback: Mutex::new(None),
+            active_sources: Arc::default(),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
@@ -281,6 +300,42 @@ impl RecordingState {
         *self.error_callback.lock().unwrap() = Some(Box::new(callback));
     }
 
+    pub fn set_source_lost_callback<F>(&self, callback: F)
+    where
+        F: Fn(DeviceType) + Send + Sync + 'static,
+    {
+        *self.source_lost_callback.lock().unwrap() = Some(Box::new(callback));
+    }
+
+    /// Declare which sources this recording captures, before opening them.
+    pub fn set_active_sources(&self, microphone: bool, system: bool) {
+        self.active_sources.mic.store(microphone, Ordering::SeqCst);
+        self.active_sources.system.store(system, Ordering::SeqCst);
+    }
+
+    pub fn active_sources(&self) -> Arc<ActiveSources> {
+        self.active_sources.clone()
+    }
+
+    /// A capture stream failed, or never opened. With another stream still
+    /// running the recording continues and the user is told; with none left
+    /// it's a fatal error, which stops and saves.
+    pub fn report_source_lost(&self, source: DeviceType) {
+        let (lost, other) = match source {
+            DeviceType::Microphone => (&self.active_sources.mic, &self.active_sources.system),
+            DeviceType::System => (&self.active_sources.system, &self.active_sources.mic),
+        };
+        // Already reported, or the streams are closing because of a stop.
+        if !lost.swap(false, Ordering::SeqCst) || !self.is_recording() {
+            return;
+        }
+        if !other.load(Ordering::SeqCst) {
+            self.report_error(AudioError::AllStreamsLost);
+        } else if let Some(callback) = self.source_lost_callback.lock().unwrap().as_ref() {
+            callback(source);
+        }
+    }
+
     /// Record an audio error. This deliberately does **not** call
     /// `stop_recording()` itself any more (issue #24): that only cleared the
     /// atomic + sender + device refs, leaving capture streams, the pipeline
@@ -419,6 +474,7 @@ impl RecordingState {
         *self.audio_sender.lock().unwrap() = None;
         *self.last_error.lock().unwrap() = None;
         *self.error_callback.lock().unwrap() = None;
+        *self.source_lost_callback.lock().unwrap() = None;
         *self.recording_start.lock().unwrap() = None;
         *self.pause_start.lock().unwrap() = None;
         *self.total_pause_duration.lock().unwrap() = std::time::Duration::ZERO;
@@ -441,9 +497,52 @@ impl Default for RecordingState {
             last_error: Mutex::new(None),
             error_callback: Mutex::new(None),
             errored: AtomicBool::new(false),
+            source_lost_callback: Mutex::new(None),
+            active_sources: Arc::default(),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         }
+    }
+}
+
+#[cfg(test)]
+mod source_lost_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn recording() -> (Arc<RecordingState>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        state.set_active_sources(true, true);
+        let (warned, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (w, s) = (warned.clone(), stopped.clone());
+        state.set_source_lost_callback(move |_| {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        state.set_error_callback(move |_| {
+            s.fetch_add(1, Ordering::SeqCst);
+        });
+        (state, warned, stopped)
+    }
+
+    #[test]
+    fn losing_one_source_warns_once_and_losing_both_stops() {
+        let (state, warned, stopped) = recording();
+        state.report_source_lost(DeviceType::Microphone);
+        state.report_source_lost(DeviceType::Microphone);
+        assert_eq!(warned.load(Ordering::SeqCst), 1);
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+        state.report_source_lost(DeviceType::System);
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn streams_closing_during_a_stop_are_not_reported() {
+        let (state, warned, stopped) = recording();
+        state.stop_recording();
+        state.report_source_lost(DeviceType::Microphone);
+        state.report_source_lost(DeviceType::System);
+        assert_eq!(warned.load(Ordering::SeqCst) + stopped.load(Ordering::SeqCst), 0);
     }
 }
