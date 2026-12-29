@@ -226,7 +226,8 @@ pub(crate) fn yaml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}') => {
+            // `<`: template plugins run a raw `<%` wherever it appears.
+            c if c.is_control() || matches!(c, '<' | '\u{2028}' | '\u{2029}' | '\u{FEFF}') => {
                 out.push_str(&format!("\\u{:04X}", c as u32));
             }
             c => out.push(c),

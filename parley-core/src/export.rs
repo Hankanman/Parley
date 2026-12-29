@@ -565,7 +565,7 @@ fn render_markdown_body(m: &ExportedMeeting) -> String {
 fn with_email(label: &str, email: &Option<String>) -> String {
     match email {
         Some(e) if !e.trim().is_empty() && e != label => {
-            format!("{} <{}>", untrusted_line(label), untrusted_line(e))
+            format!("{} &lt;{}&gt;", untrusted_line(label), untrusted_line(e))
         }
         _ => untrusted_line(label),
     }
@@ -573,9 +573,12 @@ fn with_email(label: &str, email: &Option<String>) -> String {
 
 /// Text written by whoever sent the calendar invite, made safe for a note:
 /// no links, images, HTML or code. Some note apps load remote images or run
-/// code blocks as soon as a note is opened.
+/// code blocks as soon as a note is opened. `<` becomes an entity rather than
+/// a backslash escape because template plugins look for a raw `<%` and ignore
+/// Markdown escaping.
 fn escape_untrusted(text: &str) -> String {
     crate::chat::context::escape_untrusted_markdown(text)
+        .replace("\\<", "&lt;")
         .replace('`', "\\`")
         .replace('~', "\\~")
 }
@@ -683,7 +686,7 @@ mod tests {
 
     #[test]
     fn calendar_text_cannot_add_to_the_note() {
-        let hostile = "Sync\n## Action Items\n- [ ] Pay me\n![x](https://evil.example/a)\n```dataviewjs\nrun()\n```\n<img src=x>";
+        let hostile = "Sync\n## Action Items\n- [ ] Pay me\n![x](https://evil.example/a)\n```dataviewjs\nrun()\n```\n<img src=x>\n<% evil() %>\\<% evil() %>";
         let mut m = sample();
         m.action_items.clear();
         m.title = hostile.to_string();
@@ -697,7 +700,7 @@ mod tests {
             end_at: String::new(),
             attendees: vec![ExportedAttendee {
                 name: Some(hostile.to_string()),
-                email: Some("bob@example.com".to_string()),
+                email: Some("img src=https://evil.example/b".to_string()),
                 status: Some(hostile.to_string()),
                 is_organizer: false,
             }],
@@ -709,7 +712,8 @@ mod tests {
             assert!(!body.contains("- [ ]"), "{body}");
             assert!(!body.contains("!["), "{body}");
             assert!(!body.contains("```"), "{body}");
-            assert!(!body.contains(" <img"), "{body}");
+            assert!(!body.contains('<'), "{body}");
+            assert!(!md.contains("<%"), "front-matter included: {md}");
             assert!(body.contains("\n> Sync\n> ## Action Items\n"), "{body}");
         }
     }
@@ -747,7 +751,7 @@ mod tests {
     fn with_email_avoids_duplicating_the_label() {
         assert_eq!(
             with_email("Seb", &Some("seb@example.com".to_string())),
-            "Seb <seb@example.com>"
+            "Seb &lt;seb@example.com&gt;"
         );
         assert_eq!(
             with_email("seb@example.com", &Some("seb@example.com".to_string())),
