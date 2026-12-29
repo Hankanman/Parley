@@ -32,6 +32,7 @@ const ID_KEY: &str = "parley_meeting_id";
 /// How much of each existing `.md` file is read looking for front-matter.
 const FRONT_MATTER_SCAN_BYTES: u64 = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 100;
+const MAX_TITLE_BYTES: usize = 200;
 const MAX_COLLISION_SUFFIX: u32 = 999;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -271,6 +272,16 @@ pub(crate) fn note_filename(date: &str, title: &str) -> String {
             .collect::<String>()
             .trim_end()
             .to_string();
+    }
+    // File systems limit names to 255 bytes, which 100 characters of a
+    // non-Latin script can exceed.
+    if title.len() > MAX_TITLE_BYTES {
+        let mut end = MAX_TITLE_BYTES;
+        while !title.is_char_boundary(end) {
+            end -= 1;
+        }
+        title.truncate(end);
+        title.truncate(title.trim_end().len());
     }
     if title.is_empty() {
         title = "Meeting".to_string();
@@ -665,5 +676,14 @@ mod tests {
         assert_eq!(s.active_folder(), Some(PathBuf::from("/vault/Meetings")));
         s.enabled = false;
         assert_eq!(s.active_folder(), None);
+    }
+
+    #[test]
+    fn long_non_latin_titles_fit_in_a_filename() {
+        for title in ["会".repeat(150), "🎉".repeat(150)] {
+            let name = note_filename("2026-07-15", &title);
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(name.ends_with(".md"));
+        }
     }
 }

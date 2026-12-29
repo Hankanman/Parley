@@ -246,11 +246,24 @@ pub async fn start_self_voice_enrollment_with_sink(
     .map_err(|e| format!("Enrollment capture task failed: {}", e))?
     .map_err(|e| format!("Could not open microphone '{}': {}", device, e))?;
 
-    if let Ok(mut guard) = session_slot().lock() {
-        *guard = Some(EnrollmentSession {
-            stream,
-            buffer: buffer.clone(),
-        });
+    // Cancelled (or restarted) while the microphone was opening: nobody is
+    // left to stop this stream, so don't keep it. Cancelling bumps GENERATION
+    // before it takes the slot, so checking under the lock can't miss one.
+    let superseded = {
+        let mut guard = session_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Ordering::SeqCst) == generation {
+            *guard = Some(EnrollmentSession {
+                stream,
+                buffer: buffer.clone(),
+            });
+            None
+        } else {
+            Some(stream)
+        }
+    };
+    if let Some(stream) = superseded {
+        let _ = tokio::task::spawn_blocking(move || stream.stop()).await;
+        return Err("Voice recording was cancelled".into());
     }
 
     log::info!("Voice enrollment: capture started on '{}'", device);

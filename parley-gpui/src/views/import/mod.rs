@@ -234,6 +234,8 @@ impl ImportState {
     fn begin_validate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.status = Status::Validating;
         self.error = None;
+        // Drop the previous choice, or Import stays enabled for the old file.
+        self.file_info = None;
         cx.notify();
 
         let io = AppServices::global(cx).io.clone();

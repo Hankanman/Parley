@@ -13,6 +13,7 @@ use gpui_kit::component::Root;
 use gpui_kit::*;
 use gpui_tray::{Icon, Tray};
 
+use parley_core::events::EventSinkExt as _;
 use parley_core::audio::recording_phase::RecordingPhase;
 use parley_core::audio::recording_service::{self, RecordingArgs, StartRequest};
 
@@ -266,6 +267,7 @@ fn start_recording_from_tray(cx: &mut App) {
     let services = AppServices::global(cx);
     let io = services.io.clone();
     let ctx = services.recording_context();
+    let sink = ctx.sink.clone();
     io.spawn(async move {
         let hooks = recording_service::default_start_hooks(ctx.pool.clone());
         if let Err(e) = recording_service::start(
@@ -280,6 +282,7 @@ fn start_recording_from_tray(cx: &mut App) {
         .await
         {
             log::error!("tray: failed to start recording: {}", e);
+            let _ = sink.emit_event("recording-error", &format!("Couldn't start the recording: {e}"));
         }
     });
 }
@@ -288,9 +291,11 @@ fn pause_recording_from_tray(cx: &mut App) {
     let services = AppServices::global(cx);
     let io = services.io.clone();
     let ctx = services.recording_context();
+    let sink = ctx.sink.clone();
     io.spawn(async move {
         if let Err(e) = recording_service::pause_recording(&ctx).await {
             log::error!("tray: failed to pause recording: {}", e);
+            let _ = sink.emit_event("recording-error", &format!("Couldn't pause the recording: {e}"));
         }
     });
 }
@@ -299,9 +304,11 @@ fn resume_recording_from_tray(cx: &mut App) {
     let services = AppServices::global(cx);
     let io = services.io.clone();
     let ctx = services.recording_context();
+    let sink = ctx.sink.clone();
     io.spawn(async move {
         if let Err(e) = recording_service::resume_recording(&ctx).await {
             log::error!("tray: failed to resume recording: {}", e);
+            let _ = sink.emit_event("recording-error", &format!("Couldn't resume the recording: {e}"));
         }
     });
 }
@@ -316,6 +323,7 @@ fn open_settings(cx: &mut App) {
 pub(crate) fn stop_recording(cx: &mut App) {
     let services = AppServices::global(cx);
     let ctx = services.recording_context();
+    let sink = ctx.sink.clone();
     let save_path = parley_core::paths::app_data_dir()
         .map(|dir| {
             let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
@@ -327,6 +335,7 @@ pub(crate) fn stop_recording(cx: &mut App) {
     services.io.spawn(async move {
         if let Err(e) = recording_service::stop(ctx, RecordingArgs { save_path }).await {
             log::error!("tray: failed to stop recording: {}", e);
+            let _ = sink.emit_event("recording-error", &format!("Couldn't stop the recording: {e}"));
         }
     });
 }

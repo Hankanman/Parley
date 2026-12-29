@@ -198,6 +198,9 @@ impl AppShell {
             let id = id.clone();
             self.meeting.update(cx, |view, cx| view.load(id, cx));
         }
+        if route == Route::ActionItems && self.route != route {
+            self.action_items.update(cx, |view, cx| view.on_show(cx));
+        }
         if route == Route::Ask {
             self.ask.update(cx, |view, cx| view.on_show(cx));
         }
@@ -312,23 +315,26 @@ impl AppShell {
                 .spawn(async move { MeetingsRepository::get_meetings(&pool).await })
                 .await;
 
-            let rows: Vec<MeetingRow> = match result {
+            // `None` on failure: keep showing the list we have.
+            let rows: Option<Vec<MeetingRow>> = match result {
                 Ok(Ok(models)) => {
                     log::info!("Loaded {} meeting(s) for the sidebar", models.len());
-                    models.into_iter().map(meeting_row).collect()
+                    Some(models.into_iter().map(meeting_row).collect())
                 }
                 Ok(Err(e)) => {
                     log::error!("Failed to load meetings: {e}");
-                    Vec::new()
+                    None
                 }
                 Err(e) => {
                     log::error!("Meeting list load task panicked: {e}");
-                    Vec::new()
+                    None
                 }
             };
 
             let _ = this.update(cx, |this, cx| {
-                this.meetings = rows;
+                if let Some(rows) = rows {
+                    this.meetings = rows;
+                }
                 this.meetings_loading = false;
                 cx.notify();
             });

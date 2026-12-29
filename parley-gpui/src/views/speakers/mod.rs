@@ -68,6 +68,10 @@ pub struct SpeakersView {
     /// Guards against double-saving: the progress listener fires ~10x/sec
     /// and would otherwise call `save` repeatedly once past the target.
     self_finishing: bool,
+    /// The start attempt whose microphone is still opening, so leaving or
+    /// restarting before it's ready cancels it and ignores its late result.
+    self_starting: Option<u64>,
+    self_attempt: u64,
 
     pending_toasts: Vec<(NotificationType, String)>,
 
@@ -99,6 +103,8 @@ impl SpeakersView {
             self_error: None,
             self_name_input,
             self_finishing: false,
+            self_starting: None,
+            self_attempt: 0,
             pending_toasts: Vec::new(),
         };
         this.refresh(cx);
@@ -173,6 +179,12 @@ impl SpeakersView {
     }
 
     fn start_self_voice_record(&mut self, cx: &mut Context<Self>) {
+        if self.self_starting.is_some() {
+            return;
+        }
+        self.self_attempt += 1;
+        let attempt = self.self_attempt;
+        self.self_starting = Some(attempt);
         self.self_error = None;
         self.self_progress = None;
         self.self_finishing = false;
@@ -194,12 +206,20 @@ impl SpeakersView {
             });
             let result = handle.await;
             let _ = this.update(cx, |this, cx| match result {
+                _ if this.self_starting != Some(attempt) => {}
                 Ok(Ok(())) => {
+                    this.self_starting = None;
                     this.self_mode = SelfVoiceMode::Recording;
                     cx.notify();
                 }
-                Ok(Err(e)) => this.toast(NotificationType::Error, e),
-                Err(e) => this.toast(NotificationType::Error, format!("Enrollment task panicked: {e}")),
+                Ok(Err(e)) => {
+                    this.self_starting = None;
+                    this.toast(cx, NotificationType::Error, e);
+                }
+                Err(e) => {
+                    this.self_starting = None;
+                    this.toast(cx, NotificationType::Error, format!("Enrollment task panicked: {e}"));
+                }
             });
         })
         .detach();
@@ -225,8 +245,8 @@ impl SpeakersView {
                 this.self_finishing = false;
                 match result {
                     Ok(Ok(status)) => this.apply_self_status(status, window, cx),
-                    Ok(Err(e)) => this.toast(NotificationType::Error, e),
-                    Err(e) => this.toast(NotificationType::Error, format!("Save task panicked: {e}")),
+                    Ok(Err(e)) => this.toast(cx, NotificationType::Error, e),
+                    Err(e) => this.toast(cx, NotificationType::Error, format!("Save task panicked: {e}")),
                 }
                 cx.notify();
             });
@@ -236,6 +256,7 @@ impl SpeakersView {
 
     fn cancel_self_voice_record(&mut self, cx: &mut Context<Self>) {
         self.self_mode = SelfVoiceMode::Idle;
+        self.self_starting = None;
         self.self_progress = None;
         self.self_finishing = false;
         cx.notify();
@@ -246,11 +267,11 @@ impl SpeakersView {
         });
     }
 
-    /// True while self-voice enrollment is actively recording from the mic —
+    /// True while self-voice enrollment has, or is opening, the mic —
     /// the shell checks this before letting the user navigate away, so the
     /// microphone doesn't stay open on an abandoned enrollment session.
     pub fn is_enrollment_recording(&self) -> bool {
-        self.self_mode == SelfVoiceMode::Recording
+        self.self_starting.is_some() || self.self_mode == SelfVoiceMode::Recording
     }
 
     /// Called by the shell when navigating away from this page while
@@ -276,8 +297,8 @@ impl SpeakersView {
             let result = handle.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(status)) => this.apply_self_status(status, window, cx),
-                Ok(Err(e)) => this.toast(NotificationType::Error, e),
-                Err(e) => this.toast(NotificationType::Error, format!("Rename task panicked: {e}")),
+                Ok(Err(e)) => this.toast(cx, NotificationType::Error, e),
+                Err(e) => this.toast(cx, NotificationType::Error, format!("Rename task panicked: {e}")),
             });
         })
         .detach();
@@ -313,21 +334,22 @@ impl SpeakersView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(_)) => this.refresh_self_voice(cx),
-                    Ok(Err(e)) => this.toast(NotificationType::Error, e),
-                    Err(e) => this.toast(NotificationType::Error, format!("Delete task panicked: {e}")),
+                    Ok(Err(e)) => this.toast(cx, NotificationType::Error, e),
+                    Err(e) => this.toast(cx, NotificationType::Error, format!("Delete task panicked: {e}")),
                 }
             });
         })
         .detach();
     }
 
-    fn toast(&mut self, kind: NotificationType, message: String) {
+    fn toast(&mut self, cx: &mut Context<Self>, kind: NotificationType, message: String) {
         self.pending_toasts.push((kind, message));
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(pool) = AppServices::global(cx).pool() else {
-            self.error = Some("No database — complete onboarding in the Tauri app first.".into());
+            self.error = Some("No database — finish setting up Parley first.".into());
             self.loading = false;
             return;
         };
@@ -385,7 +407,7 @@ impl SpeakersView {
                 existing.name
             );
             self.editing_id = Some(id);
-            self.toast(NotificationType::Warning, message);
+            self.toast(cx, NotificationType::Warning, message);
             cx.notify();
             return;
         }
@@ -400,8 +422,8 @@ impl SpeakersView {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(_)) => this.refresh(cx),
-                Ok(Err(e)) => log::error!("Failed to update speaker: {e}"),
-                Err(e) => log::error!("Update-speaker task panicked: {e}"),
+                Ok(Err(e)) => this.toast(cx, NotificationType::Error, format!("Couldn't update the speaker: {e}")),
+                Err(e) => this.toast(cx, NotificationType::Error, format!("Update-speaker task panicked: {e}")),
             });
         })
         .detach();
@@ -466,13 +488,13 @@ impl SpeakersView {
                 match result {
                     Ok(Ok(o)) => {
                         this.toast(
-                            NotificationType::Success,
+                            cx, NotificationType::Success,
                             format!("Relearned {}'s voice from {} of their lines", o.name, o.samples),
                         );
                         this.refresh(cx);
                     }
-                    Ok(Err(e)) => this.toast(NotificationType::Warning, e),
-                    Err(e) => this.toast(NotificationType::Error, format!("Relearn task panicked: {e}")),
+                    Ok(Err(e)) => this.toast(cx, NotificationType::Warning, e),
+                    Err(e) => this.toast(cx, NotificationType::Error, format!("Relearn task panicked: {e}")),
                 }
                 cx.notify();
             });
@@ -538,8 +560,8 @@ impl SpeakersView {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(_)) => this.refresh(cx),
-                Ok(Err(e)) => log::error!("Failed to merge speakers: {e}"),
-                Err(e) => log::error!("Merge-speakers task panicked: {e}"),
+                Ok(Err(e)) => this.toast(cx, NotificationType::Error, format!("Couldn't merge the speakers: {e}")),
+                Err(e) => this.toast(cx, NotificationType::Error, format!("Merge-speakers task panicked: {e}")),
             });
         })
         .detach();
@@ -632,7 +654,7 @@ impl SpeakersView {
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
                         this.rediarize_all = None;
-                        this.toast(NotificationType::Error, format!("Couldn't list meetings: {e}"));
+                        this.toast(cx, NotificationType::Error, format!("Couldn't list meetings: {e}"));
                         cx.notify();
                     });
                     return;
@@ -680,7 +702,7 @@ impl SpeakersView {
                     }
                     m
                 };
-                this.toast(NotificationType::Success, message);
+                this.toast(cx, NotificationType::Success, message);
                 this.refresh(cx);
                 crate::shell::refresh_meetings(cx);
                 cx.notify();
