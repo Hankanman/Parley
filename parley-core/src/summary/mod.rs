@@ -30,6 +30,8 @@ pub struct CustomOpenAIConfig {
 
 pub mod action_extraction;
 pub mod auto_summary;
+#[cfg(test)]
+mod extraction_tests;
 pub mod live_action_items;
 pub mod llm_client;
 pub mod markdown_export;
