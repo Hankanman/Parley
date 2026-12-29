@@ -14,8 +14,9 @@ Everything Parley records and produces stays on your computer. There is no accou
 
 | What | Where |
 |---|---|
-| Audio recordings | `~/Documents/parley-recordings/`, one folder per meeting |
-| Meetings, transcripts, summaries, speakers, action items and settings (including API keys) | `~/.local/share/io.github.hankanman.Parley/meeting_minutes.sqlite` |
+| Audio recordings | `~/Documents/parley-recordings/`, one folder per meeting, unless you chose another folder in [Settings → Storage](settings.md#storage) |
+| Meetings, transcripts, summaries, speakers, action items and settings | `~/.local/share/io.github.hankanman.Parley/meeting_minutes.sqlite` |
+| API keys | Your system keyring (KWallet, GNOME Keyring). Without one, the database above |
 | Whisper and summary models | `~/.local/share/io.github.hankanman.Parley/models/` |
 | Custom summary templates | `~/.local/share/io.github.hankanman.Parley/templates/` |
 | Log files | `~/.local/state/parley/logs/` |
@@ -24,7 +25,7 @@ If you used Meetily before, Parley moved its data to these locations automatical
 
 ## Backing up
 
-Quit Parley, then copy `~/.local/share/io.github.hankanman.Parley/` (you can skip `models/`, which can be downloaded again) and `~/Documents/parley-recordings/`. To restore, put them back in the same places before starting Parley.
+Quit Parley, then copy `~/.local/share/io.github.hankanman.Parley/` (you can skip `models/`, which can be downloaded again) and `~/Documents/parley-recordings/`. To restore, put them back in the same places before starting Parley. API keys in your system keyring aren't part of this backup; enter them again if you restore on another computer.
 
 ## Deleting your data
 

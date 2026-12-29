@@ -44,6 +44,7 @@ pub mod paths;
 pub mod secrets;
 pub mod speaker_diarization;
 pub mod state;
+pub mod storage;
 pub mod summary;
 pub mod utils;
 pub mod whisper_engine;

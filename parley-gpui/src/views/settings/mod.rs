@@ -17,6 +17,7 @@ mod model_utils;
 mod notifications;
 mod recording;
 mod state;
+mod storage;
 mod summary;
 mod transcription;
 
@@ -25,7 +26,7 @@ mod transcription;
 #[allow(unused_imports)]
 pub use appearance::init_theme;
 
-use gpui_kit::component::setting::Settings;
+use gpui_kit::component::setting::{SelectIndex, Settings};
 use gpui_kit::*;
 
 use crate::app_state::AppServices;
@@ -124,6 +125,11 @@ impl SettingsView {
                         }
                     }
                 }
+                parley_core::storage::PROGRESS_EVENT => {
+                    if let Some(progress) = event.decode() {
+                        storage::on_progress(progress, cx);
+                    }
+                }
                 _ => {}
             }
         })
@@ -160,11 +166,23 @@ struct BuiltinDownloadProgress {
     status: String,
 }
 
+/// Debug builds only: open on page number `PARLEY_DEV_SETTINGS_PAGE`, to go
+/// with `PARLEY_DEV_ROUTE=settings` (see `shell::dev_route`).
+fn dev_page() -> SelectIndex {
+    let page_ix = if cfg!(debug_assertions) {
+        std::env::var("PARLEY_DEV_SETTINGS_PAGE").ok().and_then(|v| v.parse().ok())
+    } else {
+        None
+    };
+    SelectIndex { page_ix: page_ix.unwrap_or(0), ..Default::default() }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let pages = vec![
             recording::page(&view, cx),
+            storage::page(&view, cx),
             transcription::page(&view, cx),
             summary::page(&view, cx),
             notifications::page(&view, cx),
@@ -176,6 +194,10 @@ impl Render for SettingsView {
 
         div()
             .size_full()
-            .child(Settings::new("app-settings").pages(pages))
+            .child(
+                Settings::new("app-settings")
+                    .default_selected_index(dev_page())
+                    .pages(pages),
+            )
     }
 }

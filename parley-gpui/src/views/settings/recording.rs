@@ -1,10 +1,8 @@
-//! "Recording" settings page: save folder, default devices, auto-save,
+//! "Recording" settings page: default devices, auto-save,
 //! meeting auto-detection.
 //! Reads/writes `recording_preferences` (`parley-core/src/audio/recording_preferences.rs`).
 
 use gpui_kit::component::{
-    button::Button,
-    h_flex,
     setting::{SettingField, SettingGroup, SettingItem, SettingPage},
     IconName,
 };
@@ -19,33 +17,8 @@ pub fn page(view: &Entity<SettingsView>, cx: &mut Context<SettingsView>) -> Sett
     let view = view.clone();
 
     SettingPage::new("Recording")
-        .icon(IconName::Folder)
+        .icon(IconName::Mic)
         .default_open(true)
-        .group(
-            SettingGroup::new().title("Storage").item(
-                SettingItem::render(|_options, _window, cx| {
-                    let folder = SettingsCache::global(cx)
-                        .recording
-                        .save_folder
-                        .to_string_lossy()
-                        .to_string();
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .gap_3()
-                        .child(folder.clone())
-                        .child(Button::new("open-save-folder").outline().label("Open folder").on_click(
-                            move |_, _, _cx| {
-                                let _ = std::process::Command::new("xdg-open")
-                                    .arg(&folder)
-                                    .spawn();
-                            },
-                        ))
-                        .into_any_element()
-                })
-                .keywords(["save folder", "recordings folder"]),
-            ),
-        )
         .group(
             SettingGroup::new().title("Devices").items(vec![
                 SettingItem::new(

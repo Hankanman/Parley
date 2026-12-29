@@ -78,6 +78,6 @@ Audio is saved in 30-second pieces while you record. If Parley crashes or your c
 
 ## Where recordings are saved
 
-Each meeting gets its own folder in `~/Documents/parley-recordings/`, containing `audio.mp4` (AAC audio, microphone and system audio on separate channels) plus the transcript as JSON. **Settings → Recording → Open folder** opens it.
+Each meeting gets its own folder in `~/Documents/parley-recordings/`, or the folder you chose in [Settings → Storage](settings.md#storage), containing `audio.mp4` (AAC audio, microphone and system audio on separate channels) plus the transcript as JSON. **Settings → Storage → Open folder** opens it.
 
 If you turn off **Auto-save recordings**, Parley keeps the transcript but not the audio, so you won't be able to re-transcribe those meetings later.
