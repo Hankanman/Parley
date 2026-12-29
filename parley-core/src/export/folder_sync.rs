@@ -172,14 +172,14 @@ pub async fn sync_meeting_note(
 
 /// The full note: front-matter, title heading, then the same body as the
 /// markdown export (summary, action items, notes, transcript).
-fn render_note(m: &ExportedMeeting) -> String {
+pub(super) fn render_note(m: &ExportedMeeting) -> String {
     let mut out = front_matter(m);
     let title = if m.title.trim().is_empty() {
         "Untitled meeting"
     } else {
         m.title.trim()
     };
-    out.push_str(&format!("\n# {title}\n"));
+    out.push_str(&format!("\n# {}\n", super::untrusted_line(title)));
     out.push_str(&super::render_markdown_body(m));
     out
 }

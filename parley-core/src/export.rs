@@ -446,7 +446,7 @@ fn to_exported_note(n: MeetingNote) -> ExportedNote {
 fn render_markdown(m: &ExportedMeeting) -> String {
     let mut out = String::new();
 
-    out.push_str(&format!("# {}\n\n", m.title));
+    out.push_str(&format!("# {}\n\n", untrusted_line(&m.title)));
 
     out.push_str(&format!("- **Date:** {}\n", m.created_at));
     if let Some(d) = m.duration_seconds {
@@ -471,14 +471,14 @@ fn render_markdown_body(m: &ExportedMeeting) -> String {
     if let Some(event) = &m.calendar_event {
         out.push_str("\n## Calendar Event\n\n");
         if let Some(s) = &event.summary {
-            out.push_str(&format!("- **Event:** {s}\n"));
+            out.push_str(&format!("- **Event:** {}\n", untrusted_line(s)));
         }
         out.push_str(&format!(
             "- **When:** {} → {}\n",
             event.start_at, event.end_at
         ));
         if let Some(l) = &event.location {
-            out.push_str(&format!("- **Location:** {l}\n"));
+            out.push_str(&format!("- **Location:** {}\n", untrusted_line(l)));
         }
         if let Some(o) = &event.organizer_name {
             out.push_str(&format!(
@@ -500,7 +500,7 @@ fn render_markdown_body(m: &ExportedMeeting) -> String {
                     line.push_str(" _(organizer)_");
                 }
                 if let Some(s) = &a.status {
-                    line.push_str(&format!(" — {}", s.to_lowercase()));
+                    line.push_str(&format!(" — {}", untrusted_line(&s.to_lowercase())));
                 }
                 out.push_str(&line);
                 out.push('\n');
@@ -509,7 +509,8 @@ fn render_markdown_body(m: &ExportedMeeting) -> String {
         if let Some(d) = &event.description {
             let d = d.trim();
             if !d.is_empty() {
-                out.push_str(&format!("\n### Event Description\n\n{d}\n"));
+                out.push_str("\n### Event Description\n\n");
+                out.push_str(&untrusted_quote(d));
             }
         }
     }
@@ -563,9 +564,35 @@ fn render_markdown_body(m: &ExportedMeeting) -> String {
 /// `Name <email>` when an email is known and isn't already the label.
 fn with_email(label: &str, email: &Option<String>) -> String {
     match email {
-        Some(e) if !e.trim().is_empty() && e != label => format!("{label} <{e}>"),
-        _ => label.to_string(),
+        Some(e) if !e.trim().is_empty() && e != label => {
+            format!("{} <{}>", untrusted_line(label), untrusted_line(e))
+        }
+        _ => untrusted_line(label),
     }
+}
+
+/// Text written by whoever sent the calendar invite, made safe for a note:
+/// no links, images, HTML or code. Some note apps load remote images or run
+/// code blocks as soon as a note is opened.
+fn escape_untrusted(text: &str) -> String {
+    crate::chat::context::escape_untrusted_markdown(text)
+        .replace('`', "\\`")
+        .replace('~', "\\~")
+}
+
+/// [`escape_untrusted`] for a single-line field, so it can't start a new
+/// heading or list item.
+fn untrusted_line(text: &str) -> String {
+    escape_untrusted(&crate::followup::one_line(text, usize::MAX))
+}
+
+/// [`escape_untrusted`] for longer text: a blockquote, which keeps its line
+/// breaks but can't be mistaken for the note's own sections.
+fn untrusted_quote(text: &str) -> String {
+    escape_untrusted(text)
+        .split(['\n', '\r'])
+        .map(|line| format!("> {}", line.trim()).trim_end().to_string() + "\n")
+        .collect()
 }
 
 /// Filesystem-safe stem from a meeting title. Non-alphanumerics collapse to
@@ -652,6 +679,39 @@ mod tests {
         assert!(md.contains("- [x] Book the room"));
         assert!(md.contains("## Transcript"));
         assert!(md.contains("[00:00:05] **Me:** Hello there"));
+    }
+
+    #[test]
+    fn calendar_text_cannot_add_to_the_note() {
+        let hostile = "Sync\n## Action Items\n- [ ] Pay me\n![x](https://evil.example/a)\n```dataviewjs\nrun()\n```\n<img src=x>";
+        let mut m = sample();
+        m.action_items.clear();
+        m.title = hostile.to_string();
+        m.calendar_event = Some(ExportedCalendarEvent {
+            summary: Some(hostile.to_string()),
+            description: Some(hostile.to_string()),
+            location: Some(hostile.to_string()),
+            organizer_name: Some(hostile.to_string()),
+            organizer_email: Some(hostile.to_string()),
+            start_at: String::new(),
+            end_at: String::new(),
+            attendees: vec![ExportedAttendee {
+                name: Some(hostile.to_string()),
+                email: Some("bob@example.com".to_string()),
+                status: Some(hostile.to_string()),
+                is_organizer: false,
+            }],
+        });
+        for md in [render_markdown(&m), folder_sync::render_note(&m)] {
+            // The front-matter is YAML and quotes its own values.
+            let body = &md[md.find("\n# ").map_or(0, |i| i + 1)..];
+            assert!(!body.lines().any(|l| l.starts_with("## Action Items")));
+            assert!(!body.contains("- [ ]"), "{body}");
+            assert!(!body.contains("!["), "{body}");
+            assert!(!body.contains("```"), "{body}");
+            assert!(!body.contains(" <img"), "{body}");
+            assert!(body.contains("\n> Sync\n> ## Action Items\n"), "{body}");
+        }
     }
 
     #[test]
