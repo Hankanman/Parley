@@ -24,7 +24,7 @@ use crate::summary::processor::rough_token_count;
 /// modest GPUs (e.g. RTX 30xx-class) even when the actual prompt is a few
 /// thousand tokens. Sizing n_ctx to what the request actually needs avoids
 /// the OOM without changing user-visible behavior.
-fn pick_context_size(prompt_tokens: usize, max_tokens: i32, model_max_ctx: u32) -> u32 {
+pub(crate) fn pick_context_size(prompt_tokens: usize, max_tokens: i32, model_max_ctx: u32) -> u32 {
     const SAFETY_BUFFER_TOKENS: usize = 1024;
     const MIN_CTX: u32 = 4096;
 
@@ -134,6 +134,16 @@ pub async fn generate_with_builtin(
             *global_manager = Some(Arc::new(new_manager));
         }
         global_manager.clone().unwrap()
+    };
+
+    // One generation at a time: switching model or cancelling restarts the
+    // process, which must never happen under somebody else's request.
+    let _turn = match cancellation_token {
+        Some(token) => tokio::select! {
+            turn = manager.begin_turn() => turn,
+            _ = token.cancelled() => return Err(anyhow!("Generation cancelled by user")),
+        },
+        None => manager.begin_turn().await,
     };
 
     // Ensure sidecar is running with this model

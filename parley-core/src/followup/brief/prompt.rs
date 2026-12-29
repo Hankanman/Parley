@@ -169,6 +169,18 @@ fn meeting_block(label: &str, meeting: &RelatedMeeting) -> String {
     out
 }
 
+/// "1. Ship it" → "Ship it", leaving text that merely starts with a number
+/// ("3 engineers", "2.5M budget") alone.
+fn strip_list_number(line: &str) -> &str {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == line.len() {
+        return line;
+    }
+    rest.strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))
+        .unwrap_or(line)
+}
+
 /// The parts of a Markdown summary a brief needs, for meetings without a
 /// structured summary (older or edited ones): its opening paragraph as the
 /// overview, and the items under any "…decision…" and "…question…"
@@ -190,11 +202,9 @@ pub fn markdown_digest(markdown: &str) -> String {
         match heading {
             Some(h) => sections.push((h.to_lowercase(), Vec::new())),
             None => {
-                let item = trimmed
-                    .trim_start_matches(['*', '-', '•'])
-                    .trim_start()
-                    .trim_start_matches(|c: char| c.is_ascii_digit())
-                    .trim_start_matches(['.', ')'])
+                let item = strip_list_number(
+                    trimmed.trim_start_matches(['*', '-', '•']).trim_start(),
+                )
                     .trim()
                     .replace("**", "");
                 if !item.is_empty() {
@@ -532,5 +542,13 @@ mod tests {
         c.total_related = 2;
         assert!(!c.has_substance());
         assert!(no_history_message(&c).contains("none of them has a summary"));
+    }
+
+    #[test]
+    fn only_list_numbers_are_stripped() {
+        assert_eq!(strip_list_number("1. Ship it"), "Ship it");
+        assert_eq!(strip_list_number("12) Ship it"), "Ship it");
+        assert_eq!(strip_list_number("3 engineers to hire"), "3 engineers to hire");
+        assert_eq!(strip_list_number("2.5M budget approved"), "2.5M budget approved");
     }
 }

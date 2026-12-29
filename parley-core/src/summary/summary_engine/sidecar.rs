@@ -54,6 +54,10 @@ pub struct SidecarManager {
     /// reading back a response meant for a different request.
     request_lock: Mutex<()>,
 
+    /// Held by one generation from choosing the model to reading the answer,
+    /// so a queued request can't restart or stop the process under it.
+    turn: Mutex<()>,
+
     /// Bumped by every `spawn()`. Background loops capture the value at
     /// their spawn and exit when it changes, so a respawn retires the
     /// previous spawn's loops instead of stacking new ones on top.
@@ -67,6 +71,13 @@ pub struct SidecarManager {
 
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
+}
+
+/// One caller's exclusive use of the sidecar. Counts as an active request, so
+/// a graceful or idle shutdown waits for it.
+pub struct Turn<'a> {
+    _request: RequestGuard,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// RAII guard for tracking active requests
@@ -114,6 +125,7 @@ impl SidecarManager {
             should_shutdown: AtomicBool::new(false),
             active_request_count: Arc::new(AtomicUsize::new(0)),
             request_lock: Mutex::new(()),
+            turn: Mutex::new(()),
             spawn_generation: AtomicU64::new(0),
             helper_binary_path,
             current_model_path: RwLock::new(None),
@@ -262,12 +274,30 @@ impl SidecarManager {
         ))
     }
 
+    /// Wait for exclusive use of the sidecar. Safe to abandon while waiting.
+    pub async fn begin_turn(&self) -> Turn<'_> {
+        let request = RequestGuard::new(self.active_request_count.clone());
+        Turn {
+            _request: request,
+            _turn: self.turn.lock().await,
+        }
+    }
+
+    /// Whether the process is still there, whatever the last ping said.
+    async fn is_alive(&self) -> bool {
+        self.child_process
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
     /// Ensure sidecar is running, spawn if needed
     pub async fn ensure_running(this: &Arc<Self>, model_path: PathBuf) -> Result<()> {
         // Check if already running with correct model
         {
             let current_model = this.current_model_path.read().await;
-            if current_model.as_ref() == Some(&model_path) && this.is_healthy() {
+            if current_model.as_ref() == Some(&model_path) && this.is_healthy() && this.is_alive().await {
                 log::debug!("Sidecar already running with correct model");
                 this.update_activity().await;
                 return Ok(());
@@ -377,6 +407,22 @@ impl SidecarManager {
         // response line.
         let _req_lock = self.request_lock.lock().await;
 
+        let result = self.exchange(&request_json, timeout, on_chunk).await;
+        if result.is_err() {
+            // The pipe is dead or out of step; the next request restarts it.
+            self.is_healthy.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Write one request and read up to its terminal response. The caller
+    /// holds `request_lock`.
+    async fn exchange(
+        &self,
+        request_json: &str,
+        timeout: Duration,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<Response> {
         // Write request to stdin
         {
             let mut stdin_lock = self.stdin_writer.lock().await;
