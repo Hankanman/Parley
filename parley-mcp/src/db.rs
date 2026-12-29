@@ -182,17 +182,26 @@ pub fn escape_like(query: &str) -> String {
 /// query isn't found (which happens for a `%`-escaped search that matched a
 /// different row than the snippet's).
 pub fn make_snippet(text: &str, query: &str, radius: usize) -> String {
-    let haystack = text.to_lowercase();
-    let needle = query.to_lowercase();
-
-    let hit = haystack.find(&needle).unwrap_or(0);
-    // Char-boundary-safe window: work in chars, not bytes, so multi-byte text
-    // can't panic the slice.
     let chars: Vec<char> = text.chars().collect();
-    let hit_char = text[..hit].chars().count();
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    // Lowercasing can change a text's length ("İ" becomes two characters), so
+    // keep each lowercase character's position in the original.
+    let (haystack, origin): (Vec<char>, Vec<usize>) = chars
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.to_lowercase().map(move |l| (l, i)))
+        .unzip();
+    let hit_char = if needle.is_empty() {
+        0
+    } else {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map_or(0, |i| origin[i])
+    };
 
     let start = hit_char.saturating_sub(radius);
-    let end = (hit_char + needle.chars().count() + radius).min(chars.len());
+    let end = (hit_char + needle.len() + radius).min(chars.len());
 
     let mut snippet = String::new();
     if start > 0 {
@@ -1203,6 +1212,12 @@ mod tests {
         assert_eq!(escape_like("a_b"), "a\\_b");
         assert_eq!(escape_like("back\\slash"), "back\\\\slash");
         assert_eq!(escape_like("plain text"), "plain text");
+    }
+
+    #[test]
+    fn snippet_survives_letters_that_change_length() {
+        let text = format!("{} budget review", "İ".repeat(8));
+        assert!(make_snippet(&text, "BUDGET", 3).contains("budget"));
     }
 
     #[test]
