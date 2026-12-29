@@ -71,7 +71,7 @@ ollama pull nomic-embed-text
 
 ### Cloud providers
 
-Paste your key under **API keys**, then choose a model from the list Parley fetches from the provider. Keys are saved in Parley's local database in plain text, so anyone with access to your user account could read them.
+Paste your key under **API keys**, then choose a model from the list Parley fetches from the provider. Keys are saved in your system keyring (KWallet or GNOME Keyring). If your desktop doesn't have one, they're saved in plain text in Parley's local database, which only your user account can read.
 
 > [!WARNING]
 > With a cloud provider, the meeting transcript is sent to that provider whenever you generate a summary, ask a question or use any other AI feature. Their privacy policy then applies. The built-in model and a local Ollama keep everything on your computer.

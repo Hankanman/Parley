@@ -5600,6 +5600,7 @@ dependencies = [
  "llama-protocol",
  "log",
  "once_cell",
+ "oo7",
  "pipewire",
  "pulldown-cmark",
  "rayon",

@@ -45,6 +45,23 @@ pub fn resolve_data_dir(base: &Path) -> PathBuf {
     }
 }
 
+/// Make `path` readable by its owner only (`0700` for a directory, `0600`
+/// for a file). The database holds every transcript, and API keys too on a
+/// desktop without a keyring. Logs rather than fails.
+pub fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+    if meta.permissions().mode() & 0o777 == mode {
+        return;
+    }
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        log::warn!("Couldn't restrict access to {}: {e}", path.display());
+    }
+}
+
 /// Result of [`migrate_legacy_data_dir_in`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Migration {
@@ -113,6 +130,20 @@ pub fn migrate_legacy_data_dir_in(base: &Path) -> Migration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restrict_to_owner_drops_group_and_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db");
+        std::fs::write(&file, b"x").unwrap();
+        for path in [dir.path(), &file] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            restrict_to_owner(path);
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(dir.path()), mode(&file)), (0o700, 0o600));
+    }
 
     #[test]
     fn fresh_install_uses_the_new_identifier() {

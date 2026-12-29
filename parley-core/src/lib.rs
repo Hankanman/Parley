@@ -41,6 +41,7 @@ pub mod onboarding;
 pub mod openai;
 pub mod openrouter;
 pub mod paths;
+pub mod secrets;
 pub mod speaker_diarization;
 pub mod state;
 pub mod summary;

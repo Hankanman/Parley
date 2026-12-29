@@ -113,6 +113,17 @@ pub fn spawn_background_init(
         });
     }
 
+    // API keys saved in plain text by earlier versions. In the background:
+    // the keyring may ask to be unlocked.
+    if let Some(pool) = pool.clone() {
+        tokio::spawn(async move {
+            let store = crate::secrets::SecretStore::system();
+            if let Err(e) = crate::secrets::migrate_plaintext_keys(&pool, &store).await {
+                log::warn!("Moving API keys to the keyring failed: {e}");
+            }
+        });
+    }
+
     // Live transcription language from Settings (`ui_config.primaryLanguage`).
     if let Some(pool) = pool.clone() {
         tokio::spawn(async move { crate::utils::load_language_preference(&pool).await });

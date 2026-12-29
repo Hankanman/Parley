@@ -96,6 +96,10 @@ tokio-util = "0.7"  # Utilities for tokio including CancellationToken
 
 reqwest = { version = "0.11", features = ["multipart", "json", "stream"] }
 
+# API keys in the desktop keyring (Secret Service). The version and features
+# GPUI already pulls in: `async-std` and `tokio` are mutually exclusive.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+
 # Directories
 dirs = "5.0.1"
 
