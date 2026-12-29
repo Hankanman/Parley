@@ -2260,9 +2260,7 @@ impl MeetingView {
         .detach();
     }
 
-    /// "Extract from summary" / "Re-extract": try the transcript-grounded
-    /// extractor first, falling back to the summary-markdown extractor if
-    /// it errors (e.g. no transcript rows to window over).
+    /// Re-extract from the transcript, or the summary if there is no transcript.
     fn extract_action_items(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.meeting_id.clone() else {
             return;
@@ -2294,46 +2292,20 @@ impl MeetingView {
                 return;
             };
 
-            let provider = config.provider;
-            let model = config.model;
-            let pool_for_transcript = pool.clone();
-            let sink_for_transcript = sink.clone();
-            let id_for_transcript = id.clone();
-            let provider_for_transcript = provider.clone();
-            let model_for_transcript = model.clone();
-            let transcript_result = io
+            let outcome = io
                 .spawn(async move {
                     parley_core::summary::transcript_action_items::extract_from_transcript(
-                        sink_for_transcript.as_ref(),
-                        &pool_for_transcript,
-                        &id_for_transcript,
-                        &provider_for_transcript,
-                        &model_for_transcript,
+                        sink.as_ref(),
+                        &pool,
+                        &id,
+                        &config.provider,
+                        &config.model,
+                        Some(&summary_markdown),
                     )
                     .await
                 })
-                .await;
-
-            let outcome = match transcript_result {
-                Ok(Ok(count)) => Ok(count),
-                _ => {
-                    // Fall back to extracting from the stored summary markdown.
-                    let id_for_summary = id.clone();
-                    io.spawn(async move {
-                        parley_core::summary::action_extraction::extract_for_meeting(
-                            sink.as_ref(),
-                            &pool,
-                            &id_for_summary,
-                            &summary_markdown,
-                            &provider,
-                            &model,
-                        )
-                        .await
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Task panicked: {e}")))
-                }
-            };
+                .await
+                .unwrap_or_else(|e| Err(format!("Task panicked: {e}")));
 
             let _ = this.update(cx, |this, cx| {
                 this.ai_extracting = false;

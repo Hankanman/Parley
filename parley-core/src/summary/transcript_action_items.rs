@@ -71,13 +71,15 @@ impl Segment {
 
 /// Extract action items from `meeting_id`'s stored transcript segments and
 /// replace the meeting's extractor-owned items. Emits `action-items-extracted`
-/// and returns the number stored. Errors if the meeting has no transcript.
+/// and returns the number stored. Manual retries can supply a summary for
+/// meetings without a transcript.
 pub async fn extract_from_transcript(
     sink: &dyn EventSink,
     pool: &SqlitePool,
     meeting_id: &str,
     provider_name: &str,
     model_name: &str,
+    fallback_summary: Option<&str>,
 ) -> Result<usize, String> {
     let rows = sqlx::query_as::<_, Transcript>(
         "SELECT * FROM transcripts WHERE meeting_id = ? \
@@ -100,6 +102,17 @@ pub async fn extract_from_transcript(
         .collect();
 
     if segments.is_empty() {
+        if let Some(summary) = fallback_summary {
+            return super::action_extraction::extract_for_meeting(
+                sink,
+                pool,
+                meeting_id,
+                summary,
+                provider_name,
+                model_name,
+            )
+            .await;
+        }
         return Err("no transcript segments to extract from".to_string());
     }
 
@@ -115,8 +128,11 @@ pub async fn extract_from_transcript(
     );
 
     let mut collected: Vec<NewActionItem> = Vec::new();
-    for window in &windows {
-        collected.extend(extract_window(&config, window, &context).await);
+    for (index, window) in windows.iter().enumerate() {
+        let items = extract_window(&config, window, &context)
+            .await
+            .map_err(|e| format!("transcript window {} of {}: {e}", index + 1, windows.len()))?;
+        collected.extend(items);
     }
 
     // Owners must be participants; due dates can't predate the meeting or
@@ -150,7 +166,7 @@ pub async fn extract_and_log(
     provider_name: &str,
     model_name: &str,
 ) {
-    match extract_from_transcript(sink, pool, meeting_id, provider_name, model_name).await {
+    match extract_from_transcript(sink, pool, meeting_id, provider_name, model_name, None).await {
         Ok(count) => info!("Transcript action-item extraction finished for {meeting_id}: {count}"),
         Err(e) => warn!("Transcript action-item extraction failed for {meeting_id}: {e}"),
     }
@@ -164,23 +180,15 @@ pub(crate) async fn extract_window(
     config: &LlmConfig,
     window: &[Segment],
     context: &MeetingContext,
-) -> Vec<NewActionItem> {
+) -> Result<Vec<NewActionItem>, String> {
     let user_prompt = format!(
         "{}Transcript:\n\n{}",
         context.prompt_block(),
         render_window(window)
     );
-    let response = match generate_summary(config, SYSTEM_PROMPT, &user_prompt, None, None).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Action-item extraction window failed: {e}");
-            return Vec::new();
-        }
-    };
-
-    let Some(items) = parse_action_items(&response) else {
-        return Vec::new();
-    };
+    let response = generate_summary(config, SYSTEM_PROMPT, &user_prompt, None, None).await?;
+    let items = parse_action_items(&response)
+        .ok_or_else(|| "could not parse action items from the model response".to_string())?;
 
     let mut out = Vec::new();
     for mut item in items {
@@ -206,7 +214,7 @@ pub(crate) async fn extract_window(
             Grounding::Hallucinated => debug_drop(&item),
         }
     }
-    out
+    Ok(out)
 }
 
 /// True when `text` is the transcript sentence echoed back verbatim rather than

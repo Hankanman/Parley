@@ -110,14 +110,19 @@ pub fn start(sink: SharedEventSink, pool: SqlitePool, provider_name: String, mod
                 .into_iter()
                 .filter(|s| s.start_secs().unwrap_or(0.0) >= cutoff)
                 .collect();
+            watermark = latest;
             if window.is_empty() {
-                watermark = latest;
                 continue;
             }
 
-            let mut items = extract_window(&config, &window, &context).await;
+            let mut items = match extract_window(&config, &window, &context).await {
+                Ok(items) => items,
+                Err(e) => {
+                    warn!("Live action-item extraction failed: {e}");
+                    continue;
+                }
+            };
             context.check_items(&mut items, None);
-            watermark = latest;
 
             // Superseded while we were awaiting the model? Drop the result.
             if GENERATION.load(Ordering::SeqCst) != generation {
