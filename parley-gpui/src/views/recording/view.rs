@@ -82,7 +82,6 @@ struct PartialUpdatePayload {
 #[derive(Debug, Deserialize)]
 struct RecordingStoppedPayload {
     meeting_id: Option<String>,
-    folder_path: Option<String>,
 }
 
 /// Wire shape of a `live-action-items` event's `items` entries (the
@@ -609,18 +608,6 @@ impl RecordingView {
             "recording-stopped" => {
                 if let Some(payload) = event.decode::<RecordingStoppedPayload>() {
                     if let Some(meeting_id) = payload.meeting_id {
-                        // Background refine after the post-stop save (speaker
-                        // refinement, then auto re-transcription if a better
-                        // model exists).
-                        if let Some(folder_path) = payload.folder_path {
-                            let services = AppServices::global(cx);
-                            services.io.spawn(recording_service::post_meeting_refine(
-                                services.recording_context(),
-                                meeting_id.clone(),
-                                folder_path,
-                            ));
-                        }
-
                         // Finish the calendar auto-link made at start: rewrite
                         // the snapshot into the final folder if the meeting is
                         // still linked to that event (a manual unlink/relink

@@ -361,9 +361,7 @@ fn replay_buffered_segments(
 // PUBLIC TYPES
 // ============================================================================
 
-/// Post-meeting improvement passes, run after a recording's row and
-/// folder exist (shells call this in the background once `recording-stopped`
-/// arrives with a `meeting_id` and `folder_path`):
+/// Post-meeting improvement passes, run after a recording's row and folder exist:
 /// 1. speaker refinement over the meeting's stored embeddings, then
 /// 2. the auto-refine re-transcription pass (skips itself when no
 ///    higher-accuracy model is downloaded).
@@ -371,7 +369,7 @@ fn replay_buffered_segments(
 /// Never fails the caller: a refinement error is logged and leaves the
 /// labels as recorded, and never blocks the transcription pass — they're
 /// independent improvements to the same meeting.
-pub async fn post_meeting_refine(
+async fn post_meeting_refine(
     ctx: RecordingContext,
     meeting_id: String,
     meeting_folder_path: String,
@@ -1199,7 +1197,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     // Emit final stop event with folder_path, meeting_name and meeting_id.
     // The frontend no longer needs meeting_id to look up *whether* it has a
     // meeting to update — the row already exists — only to know which row.
-    ctx.sink.emit_event(
+    let stopped = ctx.sink.emit_event(
         "recording-stopped",
         &serde_json::json!({
             "message": "Recording stopped",
@@ -1207,7 +1205,7 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
             "meeting_name": meeting_name_str,
             "meeting_id": meeting_id_for_stop
         }),
-    )?;
+    );
 
     // The canonical `recording-state` emit below drives the shell's tray
     // refresh — no separate tray call needed here.
@@ -1215,6 +1213,12 @@ pub async fn stop(ctx: RecordingContext, _args: RecordingArgs) -> Result<(), Str
     // `recording-stopped` has been emitted.
     emit_phase(ctx.sink.as_ref(), RecordingPhase::Idle);
 
+    // The recording view may be closed to the tray when the meeting ends.
+    if let (Some(id), Some(folder)) = (meeting_id_for_stop, folder_path_str) {
+        tokio::spawn(post_meeting_refine(ctx, id, folder));
+    }
+
+    stopped?;
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
     Ok(())
 }

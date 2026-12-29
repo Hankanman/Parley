@@ -726,10 +726,7 @@ async fn get_configured_whisper_model(pool: Option<&SqlitePool>) -> Result<Strin
 // After a live recording finishes (fast model, low latency), best-effort
 // re-run the finalized audio through this same retranscription pipeline
 // with a higher-accuracy model in the background, and upgrade the stored
-// transcript in place. Triggered by `recording_commands::trigger_post_meeting_refine`
-// once the frontend has a `meeting_id` for the just-saved meeting (the Rust
-// `stop_recording` command itself never has one — the `meetings` row, and
-// its id, is created by the frontend's follow-up `api_save_transcript` call).
+// transcript in place. The recording service starts this after speaker refinement.
 // ============================================================================
 
 /// High-accuracy models to refine with, in priority order. large-v3-q5_0 is
