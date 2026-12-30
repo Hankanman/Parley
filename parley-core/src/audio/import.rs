@@ -50,6 +50,20 @@ impl Drop for ImportGuard {
     }
 }
 
+/// The new meeting folder, holding a copy of the audio, until the meeting
+/// exists. Removed on drop, so no error or cancellation leaves it behind.
+struct UnfinishedImport(Option<PathBuf>);
+
+impl Drop for UnfinishedImport {
+    fn drop(&mut self) {
+        if let Some(folder) = self.0.take() {
+            if let Err(e) = std::fs::remove_dir_all(&folder) {
+                warn!("Couldn't remove {}: {}", folder.display(), e);
+            }
+        }
+    }
+}
+
 /// VAD redemption time in milliseconds. See retranscription.rs for the full
 /// rationale — 800ms cuts at natural meeting pauses without fragmenting
 /// breaths, and gives the diarizer one-speaker-per-segment material to embed.
@@ -259,6 +273,7 @@ pub async fn start_import_with(
 ) -> Result<ImportResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
+    crate::storage::ensure_no_job()?;
 
     // Reset cancellation flag
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
@@ -342,6 +357,7 @@ async fn run_import(
     // Create meeting folder
     let base_folder = recordings_folder();
     let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
+    let mut unfinished = UnfinishedImport(Some(meeting_folder.clone()));
 
     // Copy audio file to meeting folder
     emit_progress(sink, "copying", 10, "Copying audio file...");
@@ -363,8 +379,6 @@ async fn run_import(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        // Cleanup: remove the meeting folder
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -398,7 +412,6 @@ async fn run_import(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -425,7 +438,6 @@ async fn run_import(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -486,7 +498,6 @@ async fn run_import(
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
         return Err(anyhow!("Import cancelled"));
     }
 
@@ -662,7 +673,6 @@ async fn run_import(
     let all_transcripts = match batch_result {
         Ok(transcripts) => transcripts,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&meeting_folder);
             return Err(if IMPORT_CANCELLED.load(Ordering::SeqCst) {
                 anyhow!("Import cancelled")
             } else {
@@ -686,6 +696,8 @@ async fn run_import(
         meeting_folder.to_string_lossy().to_string(),
     )
     .await?;
+    // The meeting owns the folder from here.
+    unfinished.0 = None;
 
     // Write transcripts.json and metadata.json to the meeting folder
     emit_progress(sink, "saving", 90, "Writing transcript files...");
@@ -730,7 +742,7 @@ async fn run_import(
             meeting_id
         );
     } else if let Some(d) = diarizer {
-        crate::speaker_diarization::set_current_diarizer(Some(d));
+        crate::speaker_diarization::set_diarizer_for_meeting(d, &meeting_id);
         info!(
             "Installed import diarizer as current_diarizer for meeting {}",
             meeting_id
@@ -904,6 +916,22 @@ async fn get_configured_model(pool: Option<&SqlitePool>) -> Result<String> {
 mod tests {
     use super::super::common::{split_segment_at_silence, BatchTranscript};
     use super::*;
+
+    #[test]
+    fn unfinished_import_removes_its_folder_unless_the_meeting_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        for finished in [false, true] {
+            let folder = dir.path().join(format!("import-{finished}"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("audio.wav"), b"x").unwrap();
+            let mut guard = UnfinishedImport(Some(folder.clone()));
+            if finished {
+                guard.0 = None;
+            }
+            drop(guard);
+            assert_eq!(folder.exists(), finished);
+        }
+    }
 
     #[test]
     fn test_audio_extensions() {

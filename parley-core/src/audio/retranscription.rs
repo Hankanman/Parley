@@ -107,6 +107,7 @@ pub async fn start_retranscription_with(
 ) -> Result<RetranscriptionResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
+    crate::storage::ensure_no_job()?;
 
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
@@ -548,7 +549,7 @@ async fn run_retranscription(
             meeting_id
         );
     } else if let Some(d) = diarizer {
-        crate::speaker_diarization::set_current_diarizer(Some(d));
+        crate::speaker_diarization::set_diarizer_for_meeting(d, &meeting_id);
         info!(
             "Installed retranscription diarizer as current_diarizer for meeting {}",
             meeting_id

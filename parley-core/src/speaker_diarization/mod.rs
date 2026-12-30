@@ -732,14 +732,101 @@ mod hint_tests {
 /// ready), cleared by `stop_recording`. The transcription worker reads this
 /// to decide whether chunks get clustered or fall back to the source
 /// placeholder labels.
-static DIARIZER: Lazy<Mutex<Option<Arc<Diarizer>>>> = Lazy::new(|| Mutex::new(None));
+static DIARIZER: Lazy<Mutex<DiarizerSlot>> = Lazy::new(|| Mutex::new(DiarizerSlot::default()));
 
+/// Generic only so the ownership rules can be tested without loading a model.
+struct DiarizerSlot<T = Diarizer> {
+    diarizer: Option<Arc<T>>,
+    /// The meeting whose voices the diarizer holds. "Speaker 1" means a
+    /// different person in every meeting, so anything that learns a voice
+    /// from a label must go through [`diarizer_for_meeting`].
+    meeting_id: Option<String>,
+}
+
+impl<T> Default for DiarizerSlot<T> {
+    fn default() -> Self {
+        Self {
+            diarizer: None,
+            meeting_id: None,
+        }
+    }
+}
+
+impl<T> DiarizerSlot<T> {
+    fn prewarm(&mut self, diarizer: Arc<T>) -> bool {
+        if self.meeting_id.is_some() {
+            return false;
+        }
+        self.diarizer = Some(diarizer);
+        true
+    }
+
+    fn for_meeting(&self, meeting_id: &str) -> Option<Arc<T>> {
+        (self.meeting_id.as_deref() == Some(meeting_id))
+            .then(|| self.diarizer.clone())
+            .flatten()
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn a_diarizer_is_only_handed_to_its_own_meeting() {
+        let mut slot = DiarizerSlot::default();
+        assert!(slot.prewarm(Arc::new(1)));
+        assert_eq!(slot.for_meeting("a"), None, "belongs to no meeting yet");
+        slot.meeting_id = Some("a".into());
+        assert_eq!(slot.for_meeting("a").as_deref(), Some(&1));
+        assert_eq!(slot.for_meeting("b"), None);
+        assert!(!slot.prewarm(Arc::new(2)), "a meeting already owns the slot");
+        assert_eq!(slot.for_meeting("a").as_deref(), Some(&1));
+    }
+}
+
+/// Install a diarizer that belongs to `meeting_id`.
+pub fn set_diarizer_for_meeting(diarizer: Arc<Diarizer>, meeting_id: &str) {
+    if let Ok(mut slot) = DIARIZER.lock() {
+        *slot = DiarizerSlot {
+            diarizer: Some(diarizer),
+            meeting_id: Some(meeting_id.to_string()),
+        };
+    }
+}
+
+/// Install (or clear) a diarizer that doesn't belong to a meeting yet.
 pub fn set_current_diarizer(diarizer: Option<Arc<Diarizer>>) {
     if let Ok(mut slot) = DIARIZER.lock() {
-        *slot = diarizer;
+        *slot = DiarizerSlot {
+            diarizer,
+            meeting_id: None,
+        };
+    }
+}
+
+/// Install a pre-warmed diarizer at startup, unless a meeting already owns
+/// the slot (a recording started while the models were still loading).
+/// Returns whether it was installed.
+pub fn prewarm_diarizer(diarizer: Arc<Diarizer>) -> bool {
+    let Ok(mut slot) = DIARIZER.lock() else {
+        return false;
+    };
+    slot.prewarm(diarizer)
+}
+
+/// Record that the installed diarizer is now following `meeting_id`.
+pub fn bind_current_diarizer(meeting_id: &str) {
+    if let Ok(mut slot) = DIARIZER.lock() {
+        slot.meeting_id = Some(meeting_id.to_string());
     }
 }
 
 pub fn current_diarizer() -> Option<Arc<Diarizer>> {
-    DIARIZER.lock().ok().and_then(|s| s.clone())
+    DIARIZER.lock().ok().and_then(|s| s.diarizer.clone())
+}
+
+/// The current diarizer, but only if it holds `meeting_id`'s voices.
+pub fn diarizer_for_meeting(meeting_id: &str) -> Option<Arc<Diarizer>> {
+    DIARIZER.lock().ok()?.for_meeting(meeting_id)
 }

@@ -79,6 +79,12 @@ impl ActionItemsView {
         this
     }
 
+    /// The page came on screen: pick up edits and deletions made on a
+    /// meeting's own page, which don't raise an event.
+    pub fn on_show(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(pool) = AppServices::global(cx).pool() else {
             self.error = Some("No database yet — finish onboarding first.".into());
@@ -137,7 +143,10 @@ impl ActionItemsView {
                 .spawn(async move { ActionItemsRepository::set_status(&pool, &id_for_task, next).await })
                 .await;
             if !matches!(result, Ok(Ok(Some(_)))) {
-                let _ = this.update(cx, |this, cx| this.refresh(cx));
+                let _ = this.update(cx, |this, cx| {
+                    report_failure("save the action item", &format!("{result:?}"), cx);
+                    this.refresh(cx)
+                });
             }
         })
         .detach();
@@ -156,16 +165,17 @@ impl ActionItemsView {
     }
 
     fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.editing_id.take() else {
-            return;
-        };
         let Some(pool) = AppServices::global(cx).pool() else {
             return;
         };
         let text = self.edit_input.read(cx).value().to_string();
+        // Nothing to save: stay in the editor, Cancel is right there.
         if text.trim().is_empty() {
             return;
         }
+        let Some(id) = self.editing_id.take() else {
+            return;
+        };
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.text = text.trim().to_string();
         }
@@ -177,7 +187,10 @@ impl ActionItemsView {
                 .spawn(async move { ActionItemsRepository::update(&pool, &id, Some(text.trim()), None, None).await })
                 .await;
             if !matches!(result, Ok(Ok(Some(_)))) {
-                let _ = this.update(cx, |this, cx| this.refresh(cx));
+                let _ = this.update(cx, |this, cx| {
+                    report_failure("save the action item", &format!("{result:?}"), cx);
+                    this.refresh(cx)
+                });
             }
         })
         .detach();
@@ -210,7 +223,10 @@ impl ActionItemsView {
         cx.spawn(async move |this, cx| {
             let result = io.spawn(async move { ActionItemsRepository::delete(&pool, &id).await }).await;
             if !matches!(result, Ok(Ok(true))) {
-                let _ = this.update(cx, |this, cx| this.refresh(cx));
+                let _ = this.update(cx, |this, cx| {
+                    report_failure("delete the action item", &format!("{result:?}"), cx);
+                    this.refresh(cx)
+                });
             }
         })
         .detach();
@@ -228,9 +244,6 @@ impl ActionItemsView {
     }
 
     fn save_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(meeting_id) = self.adding_to.take() else {
-            return;
-        };
         let Some(pool) = AppServices::global(cx).pool() else {
             return;
         };
@@ -238,6 +251,9 @@ impl ActionItemsView {
         if text.trim().is_empty() {
             return;
         }
+        let Some(meeting_id) = self.adding_to.take() else {
+            return;
+        };
 
         let io = Io::global(cx);
         cx.spawn(async move |this, cx| {
@@ -248,14 +264,23 @@ impl ActionItemsView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(_)) => this.refresh(cx),
-                    Ok(Err(e)) => log::error!("Failed to add action item: {e}"),
-                    Err(e) => log::error!("Failed to add action item: {e}"),
+                    Ok(Err(e)) => report_failure("add the action item", &e.to_string(), cx),
+                    Err(e) => report_failure("add the action item", &e.to_string(), cx),
                 }
             });
         })
         .detach();
         let _ = window;
     }
+}
+
+/// Log a failed change and tell the user about it with a desktop notification.
+fn report_failure(what: &str, detail: &str, cx: &mut App) {
+    log::error!("Failed to {what}: {detail}");
+    crate::notifications::maybe_notify(
+        cx,
+        crate::notifications::Kind::SystemError(format!("Couldn't {what}.")),
+    );
 }
 
 impl Render for ActionItemsView {

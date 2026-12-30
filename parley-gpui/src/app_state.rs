@@ -26,6 +26,9 @@ pub struct AppServices {
     pub core_events: Entity<CoreEvents>,
     /// `None` on a first launch until onboarding creates the database.
     pub db: DbSlot,
+    /// Why an existing database couldn't be opened at startup. Without it, a
+    /// missing database would look like a first launch.
+    pub db_error: RwLock<Option<String>>,
     /// Shared slot for the built-in-AI (summary) model manager, pre-warmed
     /// by `bootstrap::spawn_background_init` in `main()`.
     /// Lazily initialized on first use by `service::ensure_manager`.
@@ -49,11 +52,16 @@ impl AppServices {
         self.db.read().unwrap().is_some()
     }
 
+    pub fn db_error(&self) -> Option<String> {
+        self.db_error.read().unwrap().clone()
+    }
+
     /// Install a freshly-created (or opened) database, making it visible to
     /// every subsequent `pool()` / `recording_context()` call without a
     /// restart. Called once, at the end of onboarding's setup step.
     pub fn set_db(&self, db: DatabaseManager) {
         *self.db.write().unwrap() = Some(db);
+        *self.db_error.write().unwrap() = None;
     }
 
     /// Clone of the shared slot backing the built-in-AI model manager, for

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -30,7 +31,20 @@ struct SourceState {
     buf_start_pos: u64,
     raw_next_pos: u64,
     discard_before: u64,
+    /// The stream has died: use what's buffered, then treat it as silent.
+    lost: bool,
+    /// Recent samples that arrived too late for their window, kept until we
+    /// know whether this source is catching up or resumed after a stall.
+    late: Vec<f32>,
+    /// The other source's `raw_next_pos` when `late` started filling.
+    late_since: u64,
 }
+
+/// How long a source may keep delivering late data before we decide it isn't
+/// catching up (200 ms at 48 kHz), and the cap when the other source isn't
+/// moving and so can't tell us (1 s).
+const LATE_REANCHOR_SAMPLES: usize = 9_600;
+const LATE_REANCHOR_MAX_SAMPLES: usize = 48_000;
 
 /// Ring buffer for synchronized audio mixing.
 ///
@@ -49,6 +63,11 @@ struct SourceState {
 /// we give up on that range for the lagging source (emit zeros) and advance;
 /// any data for that range that arrives later is recognized as late (via
 /// `discard_before`) and dropped rather than shifting alignment.
+///
+/// A source that *stalled* (device switch, suspended stream) delivers nothing
+/// for the gap, so its sample count stays behind for good. When late data
+/// keeps coming without catching up, the source is re-anchored to end at the
+/// other source's current position (see `ingest`).
 struct AudioMixerRingBuffer {
     mic: SourceState,
     system: SourceState,
@@ -111,6 +130,12 @@ impl AudioMixerRingBuffer {
     fn set_expected_sources(&mut self, mic: bool, system: bool) {
         self.mic.expected = mic;
         self.system.expected = system;
+    }
+
+    /// Stop waiting for sources whose stream has died.
+    fn set_lost_sources(&mut self, mic: bool, system: bool) {
+        self.mic.lost = mic;
+        self.system.lost = system;
     }
 
     fn add_samples(&mut self, device_type: DeviceType, samples: Vec<f32>) {
@@ -200,9 +225,22 @@ impl AudioMixerRingBuffer {
 
         if incoming_start + len <= src.discard_before {
             // Entirely late — the window cursor already emitted zeros for
-            // this whole range and moved on.
+            // this whole range and moved on. A delayed source catches up
+            // within a few chunks; one that stalled never does.
+            if src.late.is_empty() {
+                src.late_since = other_raw_next_pos;
+            }
+            src.late.extend(samples);
+            let other_moved = other_raw_next_pos.saturating_sub(src.late_since) as usize;
+            if (src.late.len() >= LATE_REANCHOR_SAMPLES && other_moved >= LATE_REANCHOR_SAMPLES)
+                || src.late.len() >= LATE_REANCHOR_MAX_SAMPLES
+            {
+                warn!("⚠️ {} audio resumed after a gap; realigning it", label);
+                Self::reanchor_late(src, other_raw_next_pos);
+            }
             return;
         }
+        src.late.clear();
 
         let drop_prefix = src.discard_before.saturating_sub(incoming_start) as usize;
         if drop_prefix >= samples.len() {
@@ -234,6 +272,22 @@ impl AudioMixerRingBuffer {
         }
     }
 
+    /// Move a stalled source's position forward so its held `late` samples end
+    /// at `now` (the other source's position), keeping whatever still fits in
+    /// windows that haven't been emitted.
+    fn reanchor_late(src: &mut SourceState, now: u64) {
+        let late = std::mem::take(&mut src.late);
+        let end = now.max(src.discard_before);
+        let start = end
+            .saturating_sub(late.len() as u64)
+            .max(src.discard_before);
+        let keep = (end - start) as usize;
+        src.buffer.clear();
+        src.buffer.extend(&late[late.len() - keep..]);
+        src.buf_start_pos = start;
+        src.raw_next_pos = end;
+    }
+
     /// How much real data a source can vouch for, on the common timeline —
     /// `u64::MAX`-free stand-in for "never blocks": a source we don't expect
     /// tracks the cursor exactly (always available as silence, never forces
@@ -253,7 +307,9 @@ impl AudioMixerRingBuffer {
     /// it has fallen more than `max_lag_samples` behind the other.
     /// Returns `None` when we should keep waiting for more data.
     fn plan_window(&self) -> Option<(bool, bool)> {
-        if !self.mic.expected && !self.system.expected {
+        let mic_waited = self.mic.expected && !self.mic.lost;
+        let sys_waited = self.system.expected && !self.system.lost;
+        if !mic_waited && !sys_waited {
             return None; // Nothing to mix; avoid spinning forever.
         }
 
@@ -261,8 +317,8 @@ impl AudioMixerRingBuffer {
         let window_end = wp + self.window_size_samples as u64;
         let mic_frontier = Self::frontier(&self.mic, wp);
         let sys_frontier = Self::frontier(&self.system, wp);
-        let mic_covered = !self.mic.expected || mic_frontier >= window_end;
-        let sys_covered = !self.system.expected || sys_frontier >= window_end;
+        let mic_covered = !mic_waited || mic_frontier >= window_end;
+        let sys_covered = !sys_waited || sys_frontier >= window_end;
 
         if mic_covered && sys_covered {
             return Some((false, false));
@@ -352,12 +408,20 @@ impl AudioMixerRingBuffer {
             windows.push(window);
         }
 
-        if !self.mic.buffer.is_empty() || !self.system.buffer.is_empty() {
+        // Audio from a source that had only just resumed when we stopped.
+        if !self.mic.late.is_empty() {
+            Self::reanchor_late(&mut self.mic, self.system.raw_next_pos);
+        }
+        if !self.system.late.is_empty() {
+            Self::reanchor_late(&mut self.system, self.mic.raw_next_pos);
+        }
+
+        // One source can lead by up to `max_lag_samples`, i.e. many windows.
+        while !self.mic.buffer.is_empty() || !self.system.buffer.is_empty() {
+            let wp = self.window_pos;
             let w = self.window_size_samples;
-            let mut mic_window: Vec<f32> = self.mic.buffer.drain(..).collect();
-            mic_window.resize(w, 0.0);
-            let mut sys_window: Vec<f32> = self.system.buffer.drain(..).collect();
-            sys_window.resize(w, 0.0);
+            let mic_window = Self::take_window(&mut self.mic, false, wp, w);
+            let sys_window = Self::take_window(&mut self.system, false, wp, w);
             self.window_pos += w as u64;
             windows.push((mic_window, sys_window));
         }
@@ -510,6 +574,7 @@ pub struct AudioPipeline {
     mic_processor: Option<super::mic_processor::MicProcessor>,
     // Sender for the interleaved stereo recording chunks (mic L, system R).
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    active_sources: Option<Arc<super::recording_state::ActiveSources>>,
     // Streaming partials: snapshots of in-progress utterances sent to the
     // partial-decode task. None when streaming partials are disabled.
     partial_sender: Option<mpsc::UnboundedSender<super::recording_state::PartialAudioChunk>>,
@@ -663,6 +728,7 @@ impl AudioPipeline {
             ring_buffer,
             mic_processor,
             recording_sender_for_mixed: None, // Will be set by manager
+            active_sources: None,             // Will be set by manager
             partial_sender: None,             // Will be set by manager if enabled
             mic_partial: PartialEmitState::default(),
             system_partial: PartialEmitState::default(),
@@ -732,6 +798,12 @@ impl AudioPipeline {
                     // STEP 1: Add raw audio to ring buffer for mixing
                     // Both sources arrive raw; mic processing happens per window below
                     // (`process_window`), system audio stays raw
+                    if let Some(active) = &self.active_sources {
+                        self.ring_buffer.set_lost_sources(
+                            !active.mic.load(Ordering::Relaxed),
+                            !active.system.load(Ordering::Relaxed),
+                        );
+                    }
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
 
                     // STEP 2: Process audio in fixed windows when streams have sufficient data.
@@ -989,6 +1061,7 @@ impl AudioPipelineManager {
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.active_sources = Some(state.active_sources());
         // Streaming partials (None when disabled).
         pipeline.partial_sender = partial_sender;
 
@@ -1292,6 +1365,98 @@ mod ring_buffer_tests {
         assert_eq!(mic_tail[..leftover], pattern(W, leftover)[..]);
         assert!(mic_tail[leftover..].iter().all(|&s| s == 0.0));
         assert!(sys_tail.iter().all(|&s| s == 0.0));
+    }
+
+    /// 7) A source that stalls while the other keeps going is heard again
+    /// once it resumes, lined up with what the other source is delivering.
+    #[test]
+    fn source_recovers_after_stall() {
+        let mut b = buf();
+        let mut windows = Vec::new();
+        // 1 s both, 2 s mic only, then 10 s both. Samples carry the round
+        // they were sent in, so alignment can be read back.
+        for k in 0..260 {
+            b.add_samples(DeviceType::Microphone, vec![(k + 1) as f32; W]);
+            if !(20..60).contains(&k) {
+                b.add_samples(DeviceType::System, vec![(k + 1) as f32; W]);
+            }
+            while let Some(window) = b.extract_window() {
+                windows.push(window);
+            }
+        }
+        windows.extend(b.flush_final());
+
+        let resumed: Vec<_> = windows
+            .iter()
+            .filter(|(mic, sys)| mic[0] > 60.0 && sys[0] != 0.0)
+            .collect();
+        assert!(resumed.len() >= 198, "only {} of 200 windows kept", resumed.len());
+        for (mic, sys) in resumed {
+            assert!((mic[0] - sys[0]).abs() <= 1.0, "mic {} vs system {}", mic[0], sys[0]);
+        }
+    }
+
+    /// 8) A delayed burst that catches up is still placed by position, not
+    /// treated as a resume.
+    #[test]
+    fn late_burst_that_catches_up_keeps_its_position() {
+        let mut b = buf();
+        for k in 0..32 {
+            b.add_samples(DeviceType::Microphone, vec![(k + 1) as f32; W]);
+            if k < 20 {
+                b.add_samples(DeviceType::System, vec![(k + 1) as f32; W]);
+            }
+            while b.extract_window().is_some() {}
+        }
+        for k in 20..34 {
+            b.add_samples(DeviceType::System, vec![(k + 1) as f32; W]);
+        }
+        b.add_samples(DeviceType::Microphone, vec![33.0; 2 * W]);
+        for (mic, sys) in b.flush_final() {
+            if mic[0] != 0.0 && sys[0] != 0.0 {
+                assert!((mic[0] - sys[0]).abs() <= 1.0, "mic {} vs system {}", mic[0], sys[0]);
+            }
+        }
+    }
+
+    /// A stream that dies isn't waited for, and what it had already sent is
+    /// still used.
+    #[test]
+    fn lost_source_is_not_waited_for() {
+        let mut b = buf();
+        for len in [W, W] {
+            b.add_samples(DeviceType::Microphone, vec![0.5; len]);
+        }
+        b.add_samples(DeviceType::System, vec![0.25; W]);
+        b.add_samples(DeviceType::System, vec![0.25; 600]);
+        b.add_samples(DeviceType::Microphone, vec![0.5; 2 * W]);
+        while b.window_pos < b.system.buf_start_pos {
+            b.extract_window().expect("system hasn't started yet");
+        }
+        b.extract_window().expect("both present");
+        assert!(b.extract_window().is_none(), "a live source is waited for");
+        b.set_lost_sources(false, true);
+        let second = b.extract_window().expect("system is gone, so don't wait");
+        assert!(second.0.iter().all(|&s| s == 0.5));
+        assert_eq!(second.1.iter().filter(|&&s| s != 0.0).count(), 600);
+        b.set_lost_sources(true, true);
+        assert!(b.extract_window().is_none());
+        assert!(b.flush_final().is_empty());
+    }
+
+    /// 9) Stopping while one source is ahead keeps all of what it sent.
+    #[test]
+    fn shutdown_flush_keeps_a_leading_source() {
+        let mut b = buf();
+        b.add_samples(DeviceType::Microphone, vec![1.0; W]);
+        b.add_samples(DeviceType::System, vec![0.5; W]);
+        b.add_samples(DeviceType::Microphone, vec![1.0; 8 * W]);
+        let kept: usize = b
+            .flush_final()
+            .iter()
+            .map(|(mic, _)| mic.iter().filter(|&&s| s != 0.0).count())
+            .sum();
+        assert_eq!(kept, 9 * W);
     }
 
     /// A single-source recording (system never opened) treats system as

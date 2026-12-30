@@ -648,15 +648,17 @@ impl WhisperEngine {
             return text.to_string();
         }
 
-        // Enhanced repetition detection with sliding window
-        let cleaned_words = Self::remove_word_repetitions(&words);
+        // Collapse decoder loops, longest phrase last so "a a a a a a" is
+        // handled as a repeated word.
+        let mut cleaned_words = words;
+        for phrase_len in 1..=5 {
+            cleaned_words = Self::collapse_loops(&cleaned_words, phrase_len);
+        }
 
-        // Remove phrase repetitions with more sophisticated detection
-        let cleaned_words = Self::remove_phrase_repetitions(&cleaned_words);
-
-        // Check for overall repetition ratio
+        // Mostly the same few words over and over. Short segments are left
+        // alone: "five five five five" is somebody reading out a number.
         let final_text = cleaned_words.join(" ");
-        if Self::calculate_repetition_ratio(&final_text) > 0.7 {
+        if cleaned_words.len() >= 12 && Self::calculate_repetition_ratio(&final_text) > 0.7 {
             // Performance optimization: reduce repetition ratio logging to debug level
             perf_debug!(
                 "High repetition ratio detected, filtering out: '{}'",
@@ -668,100 +670,71 @@ impl WhisperEngine {
         final_text
     }
 
-    // Check for obviously meaningless patterns
+    /// Text that is nothing but a stock hallucination, a sound marker or
+    /// filler noise. Matches the whole segment: people do say "applause" and
+    /// "like and subscribe" in the middle of real sentences.
     fn is_meaningless_output(text: &str) -> bool {
-        let text_lower = text.to_lowercase();
-
-        // Check for common meaningless patterns
-        let meaningless_patterns = [
+        const PHRASES: [&str; 6] = [
             "thank you for watching",
             "thanks for watching",
             "like and subscribe",
             "music playing",
             "applause",
             "laughter",
-            "um um um",
-            "uh uh uh",
-            "ah ah ah",
         ];
-
-        for pattern in &meaningless_patterns {
-            if text_lower.contains(pattern) {
+        let lower = text.to_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() {
+            return false;
+        }
+        for phrase in PHRASES {
+            let phrase: Vec<&str> = phrase.split(' ').collect();
+            if words.len() % phrase.len() == 0 && words.chunks(phrase.len()).all(|c| c == phrase) {
                 return true;
             }
         }
-
-        // Check if text is mostly the same character or very short repetitive patterns
-        let unique_chars: HashSet<char> = text.chars().collect();
-        if unique_chars.len() <= 3 && text.len() > 10 {
+        if words.len() >= 3
+            && ["um", "uh", "ah"].contains(&words[0])
+            && words.iter().all(|w| *w == words[0])
+        {
             return true;
         }
 
-        false
+        // Mostly the same character or a very short repetitive pattern. Not
+        // for digits, which can be a reference or phone number.
+        let unique_chars: HashSet<char> = text.chars().collect();
+        unique_chars.len() <= 3 && text.len() > 10 && !text.chars().any(|c| c.is_ascii_digit())
     }
 
-    // Enhanced word repetition removal
-    fn remove_word_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        let mut cleaned_words = Vec::new();
+    /// Collapse a phrase of `phrase_len` words repeated back to back more
+    /// often than people do in speech, which is how a stuck decoder looks.
+    /// Shorter runs ("very very good", "five five five") are kept as spoken.
+    fn collapse_loops<'a>(words: &[&'a str], phrase_len: usize) -> Vec<&'a str> {
+        let min_repeats = if phrase_len == 1 { 6 } else { 4 };
+        let mut out = Vec::with_capacity(words.len());
         let mut i = 0;
-
         while i < words.len() {
-            let current_word = words[i];
-            let mut repeat_count = 1;
-
-            // Count consecutive repetitions of the same word
-            while i + repeat_count < words.len() && words[i + repeat_count] == current_word {
-                repeat_count += 1;
-            }
-
-            // Be more aggressive: if word is repeated 2+ times, only keep one instance
-            if repeat_count >= 2 {
-                cleaned_words.push(current_word);
-                i += repeat_count;
-            } else {
-                cleaned_words.push(current_word);
-                i += 1;
-            }
-        }
-
-        cleaned_words
-    }
-
-    // Enhanced phrase repetition removal with variable length detection
-    fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        if words.len() < 4 {
-            return words.to_vec();
-        }
-
-        let mut final_words = Vec::new();
-        let mut i = 0;
-
-        while i < words.len() {
-            let mut phrase_found = false;
-
-            // Check for 2-word to 5-word phrase repetitions
-            for phrase_len in 2..=std::cmp::min(5, (words.len() - i) / 2) {
-                if i + phrase_len * 2 <= words.len() {
-                    let phrase1 = &words[i..i + phrase_len];
-                    let phrase2 = &words[i + phrase_len..i + phrase_len * 2];
-
-                    if phrase1 == phrase2 {
-                        // Add the phrase once and skip the repetition
-                        final_words.extend_from_slice(phrase1);
-                        i += phrase_len * 2;
-                        phrase_found = true;
-                        break;
-                    }
+            let mut repeats = 1;
+            if i + phrase_len <= words.len() {
+                let phrase = &words[i..i + phrase_len];
+                while words.get(i + repeats * phrase_len..i + (repeats + 1) * phrase_len)
+                    == Some(phrase)
+                {
+                    repeats += 1;
                 }
             }
-
-            if !phrase_found {
-                final_words.push(words[i]);
+            if repeats >= min_repeats {
+                out.extend_from_slice(&words[i..i + phrase_len]);
+                i += repeats * phrase_len;
+            } else {
+                out.push(words[i]);
                 i += 1;
             }
         }
-
-        final_words
+        out
     }
 
     // Calculate repetition ratio in text
@@ -1339,6 +1312,42 @@ pub(crate) fn pad_to_min_whisper_input(mut audio: Vec<f32>) -> Vec<f32> {
 #[cfg(test)]
 mod min_input_tests {
     use super::*;
+
+    #[test]
+    fn cleaning_keeps_what_people_really_say() {
+        for s in [
+            "The launch went well, there was applause at the end, and we agreed to ship on Friday.",
+            "Remind viewers to like and subscribe in the outro.",
+            "Call me on oh seven seven five five five one two.",
+            "five five five five",
+            "I think that that is a very very good idea.",
+            "The reference is 4 4 4 7 7 4 4 7.",
+            "It went from ten to twenty ten to twenty percent.",
+        ] {
+            assert_eq!(WhisperEngine::clean_repetitive_text(s), s);
+        }
+    }
+
+    #[test]
+    fn cleaning_still_removes_hallucinations_and_loops() {
+        for s in [
+            "Thanks for watching!",
+            "[Applause]",
+            "(laughter) (laughter)",
+            "Um, um, um.",
+            "aaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(WhisperEngine::clean_repetitive_text(s), "", "{s}");
+        }
+        assert_eq!(
+            WhisperEngine::clean_repetitive_text(&format!("Right {}then", "okay ".repeat(20))),
+            "Right okay then"
+        );
+        assert_eq!(
+            WhisperEngine::clean_repetitive_text(&"I will do it. ".repeat(9)),
+            "I will do it."
+        );
+    }
 
     #[test]
     fn pads_short_input_to_floor() {

@@ -5,6 +5,8 @@
 //! error). Calls the core recovery functions (`list_interrupted_meetings` /
 //! `recover_meeting`) directly.
 
+use std::collections::HashSet;
+
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
     button::{Button, ButtonVariants as _},
@@ -63,6 +65,11 @@ struct RecoveryState {
     rows: Vec<InterruptedMeetingRow>,
     busy: Option<String>,
     error: Option<String>,
+    /// Meetings whose audio couldn't be rebuilt, which can still be kept
+    /// without it.
+    audio_failed: HashSet<String>,
+    /// Meeting id whose Delete button is waiting for a second click.
+    confirm_delete: Option<String>,
     /// Meeting id whose transcript preview is currently expanded, if any —
     /// mirrors `TranscriptRecovery.tsx`'s "select a meeting to preview" list.
     preview_id: Option<String>,
@@ -77,6 +84,8 @@ impl RecoveryState {
             rows,
             busy: None,
             error: None,
+            audio_failed: HashSet::new(),
+            confirm_delete: None,
             preview_id: None,
             preview_loading: false,
             preview_transcripts: Vec::new(),
@@ -141,15 +150,17 @@ impl RecoveryState {
         .detach();
     }
 
-    /// Merge any leftover
-    /// `.checkpoints/` audio into `audio.mp4` (best-effort — transcripts
-    /// recover regardless), then mark the row `"completed"`.
+    /// Merge any leftover `.checkpoints/` audio into `audio.mp4`, then mark
+    /// the row `"completed"`. If the audio can't be rebuilt the row stays as
+    /// it is and the error is shown; a second go keeps just the transcript,
+    /// leaving the raw audio on disk.
     fn recover(&mut self, meeting_id: String, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some(meeting_id.clone());
         self.error = None;
+        self.confirm_delete = None;
         cx.notify();
 
         let Some(pool) = AppServices::global(cx).pool() else {
@@ -160,28 +171,29 @@ impl RecoveryState {
         };
         let io = AppServices::global(cx).io.clone();
         let id_for_task = meeting_id.clone();
+        let skip_audio = self.audio_failed.contains(&meeting_id);
 
         cx.spawn(async move |this, cx| {
             let result = io
                 .spawn(async move {
                     let meeting = MeetingsRepository::get_meeting_metadata(&pool, &id_for_task)
                         .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "Meeting not found".to_string())?;
+                        .map_err(|e| (false, e.to_string()))?
+                        .ok_or_else(|| (false, "Meeting not found".to_string()))?;
 
                     let mut duration_seconds = None;
                     let mut audio_path = None;
-                    if let Some(folder) = meeting.folder_path.clone() {
+                    if let Some(folder) = meeting.folder_path.clone().filter(|_| !skip_audio) {
                         if has_audio_checkpoints(folder.clone()).await.unwrap_or(false) {
-                            if let Ok(status) =
-                                recover_audio_from_checkpoints(folder.clone(), 48000).await
-                            {
-                                if status.status == "success" {
-                                    let _ = cleanup_checkpoints(folder.clone()).await;
-                                }
-                                duration_seconds = Some(status.estimated_duration_seconds);
-                                audio_path = status.audio_file_path;
+                            let status = recover_audio_from_checkpoints(folder.clone(), 48000)
+                                .await
+                                .map_err(|e| (true, e))?;
+                            if status.status != "success" {
+                                return Err((true, status.message));
                             }
+                            let _ = cleanup_checkpoints(folder.clone()).await;
+                            duration_seconds = Some(status.estimated_duration_seconds);
+                            audio_path = status.audio_file_path;
                         }
                     }
 
@@ -192,7 +204,7 @@ impl RecoveryState {
                         audio_path.as_deref(),
                     )
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (false, e.to_string()))
                 })
                 .await;
 
@@ -204,7 +216,19 @@ impl RecoveryState {
                         shell::refresh_meetings(cx);
                         log::info!("Recovered interrupted meeting {}", meeting_id);
                     }
-                    Ok(Err(e)) => this.error = Some(e),
+                    Ok(Err((audio, e))) => {
+                        log::warn!("Couldn't recover meeting {meeting_id}: {e}");
+                        this.error = Some(if audio {
+                            this.audio_failed.insert(meeting_id.clone());
+                            format!(
+                                "The audio couldn't be rebuilt ({e}). Free some disk space or check \
+                                 FFmpeg and restart Parley to try again, or keep just the transcript. \
+                                 The raw audio stays on disk either way."
+                            )
+                        } else {
+                            e
+                        });
+                    }
                     Err(e) => this.error = Some(format!("Recovery task panicked: {}", e)),
                 }
                 cx.notify();
@@ -219,8 +243,14 @@ impl RecoveryState {
         if self.busy.is_some() {
             return;
         }
+        if self.confirm_delete.as_ref() != Some(&meeting_id) {
+            self.confirm_delete = Some(meeting_id);
+            cx.notify();
+            return;
+        }
         self.busy = Some(meeting_id.clone());
         self.error = None;
+        self.confirm_delete = None;
         cx.notify();
 
         let Some(pool) = AppServices::global(cx).pool() else {
@@ -359,6 +389,8 @@ fn render_body<'a>(
     let rows = s.rows.clone();
     let busy = s.busy.clone();
     let error = s.error.clone();
+    let audio_failed = s.audio_failed.clone();
+    let confirm_delete = s.confirm_delete.clone();
     let preview_id = s.preview_id.clone();
     let preview_loading = s.preview_loading;
     let preview_transcripts = s.preview_transcripts.clone();
@@ -366,7 +398,8 @@ fn render_body<'a>(
 
     let mut body = v_flex().gap_3().w_full().child(Label::new(
         "A previous run of Parley closed unexpectedly while one of these meetings \
-         was recording. You can recover what was captured, or discard it.",
+         was recording, or couldn't save its audio. You can recover what was captured, \
+         or delete the meeting. Deleting leaves any audio files on disk.",
     ));
 
     if let Some(err) = error {
@@ -379,6 +412,18 @@ fn render_body<'a>(
         let delete_id = id.clone();
         let preview_toggle_id = id.clone();
         let is_busy = busy.as_deref() == Some(id.as_str());
+        let recover_label = if is_busy {
+            "Working…"
+        } else if audio_failed.contains(&id) {
+            "Keep transcript only"
+        } else {
+            "Recover"
+        };
+        let delete_label = if confirm_delete.as_deref() == Some(id.as_str()) {
+            "Really delete?"
+        } else {
+            "Delete"
+        };
         let is_previewing = preview_id.as_deref() == Some(id.as_str());
         let recover_state = state.clone();
         let delete_state = state.clone();
@@ -413,7 +458,7 @@ fn render_body<'a>(
                         )
                         .child(
                             Button::new(SharedString::from(format!("recovery-delete-{}", id)))
-                                .label("Delete")
+                                .label(delete_label)
                                 .disabled(is_busy)
                                 .on_click(move |_, _, cx| {
                                     delete_state.update(cx, |s, cx| s.delete(delete_id.clone(), cx));
@@ -421,7 +466,7 @@ fn render_body<'a>(
                         )
                         .child(
                             Button::new(SharedString::from(format!("recovery-recover-{}", id)))
-                                .label(if is_busy { "Working…" } else { "Recover" })
+                                .label(recover_label)
                                 .primary()
                                 .disabled(is_busy)
                                 .on_click(move |_, _, cx| {

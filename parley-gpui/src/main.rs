@@ -14,6 +14,7 @@ mod recovery;
 mod root;
 mod runtime;
 mod shell;
+mod single_instance;
 mod theme;
 mod tray;
 mod ui;
@@ -73,8 +74,19 @@ fn main() {
     // Paths first, then the database (blocking, so everything after it sees
     // the pool), then background init with the pool.
     bootstrap::init_paths();
+    // Before the database: opening it marks unfinished recordings as crashed.
+    let mut instance = match parley_core::paths::app_data_dir().map(|dir| single_instance::claim(&dir)) {
+        Ok(single_instance::Claim::First(instance)) => Some(instance),
+        Ok(single_instance::Claim::AlreadyRunning) => {
+            log::info!("Parley is already running; showing that window instead");
+            eprintln!("Parley is already running.");
+            return;
+        }
+        Err(_) => None,
+    };
     parley_core::mcp_config::record_appimage_path();
     desktop_icon::spawn();
+    let mut db_error = None;
     let db = match io.block_on(bootstrap::prepare_database()) {
         Ok(StartupOutcome::Initialized(db)) => Some(db),
         Ok(StartupOutcome::FirstLaunch) => {
@@ -83,6 +95,7 @@ fn main() {
         }
         Err(e) => {
             log::error!("Database startup failed: {}", e);
+            db_error = Some(e);
             None
         }
     };
@@ -138,8 +151,18 @@ fn main() {
             sink: sink.clone(),
             core_events,
             db,
+            db_error: RwLock::new(db_error),
             builtin_manager,
         });
+
+        if let Some(mut instance) = instance.take() {
+            cx.spawn(async move |cx| {
+                while instance.next_show_request().await.is_some() {
+                    cx.update(tray::open_parley);
+                }
+            })
+            .detach();
+        }
 
         cx.spawn(async move |cx| {
             let _ = cx.update(|cx| {

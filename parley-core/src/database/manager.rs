@@ -91,17 +91,22 @@ impl DatabaseManager {
                     log::warn!("Database appears corrupted, likely due to orphaned WAL file. Attempting recovery...");
                     log::warn!("Error details: {}", error_msg);
 
-                    // Delete potentially corrupted WAL/SHM files
+                    // Set the WAL/SHM files aside rather than deleting them: the
+                    // WAL can hold recent work that somebody may want back.
+                    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                    let aside = |p: &std::path::Path| {
+                        std::path::PathBuf::from(format!("{}.corrupt-{stamp}", p.display()))
+                    };
                     if wal_path.exists() {
-                        match fs::remove_file(&wal_path) {
-                            Ok(_) => log::info!("Removed orphaned WAL file: {:?}", wal_path),
-                            Err(e) => log::warn!("Failed to remove WAL file: {}", e),
+                        match fs::rename(&wal_path, aside(&wal_path)) {
+                            Ok(_) => log::info!("Set aside orphaned WAL file: {:?}", wal_path),
+                            Err(e) => log::warn!("Failed to set aside WAL file: {}", e),
                         }
                     }
                     if shm_path.exists() {
-                        match fs::remove_file(&shm_path) {
-                            Ok(_) => log::info!("Removed orphaned SHM file: {:?}", shm_path),
-                            Err(e) => log::warn!("Failed to remove SHM file: {}", e),
+                        match fs::rename(&shm_path, aside(&shm_path)) {
+                            Ok(_) => log::info!("Set aside orphaned SHM file: {:?}", shm_path),
+                            Err(e) => log::warn!("Failed to set aside SHM file: {}", e),
                         }
                     }
 

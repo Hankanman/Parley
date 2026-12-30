@@ -90,6 +90,7 @@ async fn run(sink: &SharedEventSink, pool: &SqlitePool, meeting_id: &str) -> Res
     if crate::audio::recording_service::current_meeting_id().as_deref() == Some(meeting_id) {
         return Err(anyhow!("This meeting is still being recorded."));
     }
+    crate::storage::ensure_no_job()?;
     let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id)
         .fetch_optional(pool)
@@ -221,7 +222,7 @@ async fn run(sink: &SharedEventSink, pool: &SqlitePool, meeting_id: &str) -> Res
     // Let "name this speaker" learn from this session's embeddings, as after
     // a retranscription — unless a live recording owns the slot.
     if !crate::audio::recording_service::is_recording().await {
-        super::set_current_diarizer(Some(diarizer));
+        super::set_diarizer_for_meeting(diarizer, meeting_id);
     }
 
     log::info!(

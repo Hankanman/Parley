@@ -33,11 +33,22 @@ pub async fn fetch_and_expand(url: &str) -> Result<Vec<OccurrenceForUpsert>> {
         .build()
         .context("building reqwest client")?;
 
-    let resp = client.get(url).send().await.context("fetching ICS URL")?;
+    // The URL is usually a secret "anyone with the link" address, so it must
+    // not end up in the stored error or the log.
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("fetching ICS URL")?;
     if !resp.status().is_success() {
-        return Err(anyhow!("ICS endpoint returned {} ({})", resp.status(), url));
+        return Err(anyhow!("ICS endpoint returned {}", resp.status()));
     }
-    let body = resp.text().await.context("reading ICS body")?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| e.without_url())
+        .context("reading ICS body")?;
     let masters = parser::parse_ics(&body)?;
 
     let now = Utc::now();

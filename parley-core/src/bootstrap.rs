@@ -146,8 +146,9 @@ pub fn spawn_background_init(
         tokio::spawn(async move {
             match speaker_diarization::service::build_diarizer(pool.as_ref()).await {
                 Ok(Some(diarizer)) => {
-                    speaker_diarization::set_current_diarizer(Some(diarizer));
-                    log::info!("✅ Speaker diarizer pre-initialized at startup");
+                    if speaker_diarization::prewarm_diarizer(diarizer) {
+                        log::info!("✅ Speaker diarizer pre-initialized at startup");
+                    }
                 }
                 Ok(None) => {
                     log::info!("Speaker diarizer pre-init skipped (model not downloaded yet)")
@@ -391,8 +392,9 @@ async fn ensure_required_models_downloaded(sink: SharedEventSink, pool: Option<&
     // pay the load cost.
     match speaker_diarization::service::build_diarizer(pool).await {
         Ok(Some(diarizer)) => {
-            speaker_diarization::set_current_diarizer(Some(diarizer));
-            log::info!("✅ [startup-download] speaker diarizer initialized");
+            if speaker_diarization::prewarm_diarizer(diarizer) {
+                log::info!("✅ [startup-download] speaker diarizer initialized");
+            }
         }
         Ok(None) => {
             log::warn!("[startup-download] speaker model present but diarizer build returned None")
@@ -412,10 +414,12 @@ async fn ensure_required_models_downloaded(sink: SharedEventSink, pool: Option<&
 pub async fn finish_recording_for_exit(ctx: audio::recording_service::RecordingContext) {
     use audio::recording_service::{self, RecordingArgs};
 
-    let recording_active =
-        recording_service::is_recording().await || recording_service::is_stop_in_progress();
+    // A recording that is still opening its devices has to finish starting
+    // before it can be stopped.
+    recording_service::wait_for_start(std::time::Duration::from_secs(15)).await;
 
-    if !recording_active {
+    let stop_in_progress = recording_service::is_stop_in_progress();
+    if !stop_in_progress && !recording_service::is_recording().await {
         return;
     }
 
@@ -428,6 +432,13 @@ pub async fn finish_recording_for_exit(ctx: audio::recording_service::RecordingC
             "progress": 0
         }),
     );
+
+    // Stopped just before quitting: that stop is still transcribing and
+    // saving, so wait for it instead of starting (and failing) another.
+    if stop_in_progress {
+        recording_service::wait_for_stop().await;
+        return;
+    }
 
     let save_path = crate::paths::app_data_dir()
         .map(|dir| {

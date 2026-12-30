@@ -335,6 +335,10 @@ pub fn record_call(cx: &mut App, app: MeetingAppEvent, announce: bool) {
                 // Leave an existing recording's attribution alone.
                 if !e.contains("already") {
                     state.recording_for_call = None;
+                    notifications::maybe_notify(
+                        cx,
+                        notifications::Kind::SystemError(format!("Couldn't record the call: {e}")),
+                    );
                 }
             }
         });

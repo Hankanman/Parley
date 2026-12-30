@@ -67,11 +67,22 @@ pub struct ChatResponse {
 #[derive(Deserialize, Debug)]
 pub struct Choice {
     pub message: MessageContent,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
 pub struct MessageContent {
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+/// Ollama's native `/api/chat` response.
+#[derive(Deserialize, Debug)]
+struct OllamaChatResponse {
+    message: MessageContent,
+    #[serde(default)]
+    done_reason: Option<String>,
 }
 
 // Claude-specific request structure
@@ -93,6 +104,8 @@ pub struct ClaudeRequest {
 #[derive(Deserialize, Debug)]
 pub struct ClaudeChatResponse {
     pub content: Vec<ClaudeChatContent>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 /// One Claude content block: `text` for prose, `tool_use` (with `input`)
@@ -568,10 +581,13 @@ async fn send_chat_request(
         LLMProvider::Ollama => {
             let host = config
                 .ollama_endpoint
-                .clone()
-                .unwrap_or_else(|| "http://localhost:11434".to_string());
+                .as_deref()
+                .unwrap_or("http://localhost:11434")
+                .trim_end_matches('/');
+            // The native endpoint: the OpenAI-compatible one can't set the
+            // context size, and Ollama silently drops whatever doesn't fit.
             (
-                format!("{}/v1/chat/completions", host),
+                format!("{}/api/chat", host),
                 header::HeaderMap::new(),
             )
         }
@@ -628,7 +644,14 @@ async fn send_chat_request(
             .map_err(|_| fatal("Invalid content type".to_string()))?,
     );
 
-    let request_body = if provider != LLMProvider::Claude {
+    let request_body = if provider == LLMProvider::Ollama {
+        let model_context = crate::ollama::metadata::METADATA_CACHE
+            .get_or_fetch(&config.model, config.ollama_endpoint.as_deref())
+            .await
+            .map(|m| m.context_size as u32)
+            .unwrap_or(OLLAMA_FALLBACK_CONTEXT);
+        ollama_chat_body(config, system_prompt, user_prompt, schema, model_context)
+    } else if provider != LLMProvider::Claude {
         serde_json::json!(ChatRequest {
             model: config.model.clone(),
             messages: vec![
@@ -732,22 +755,104 @@ async fn send_chat_request(
             .await
             .map_err(|e| fatal(format!("Failed to parse LLM response: {}", e)))?;
 
-        claude_response_text(chat_response, schema.is_some()).map_err(fatal)
+        let truncated = chat_response.stop_reason.as_deref() == Some("max_tokens");
+        let text = claude_response_text(chat_response, schema.is_some()).map_err(fatal)?;
+        mark_truncated(text, truncated, schema.is_some()).map_err(fatal)
+    } else if provider == LLMProvider::Ollama {
+        let chat_response = response
+            .json::<OllamaChatResponse>()
+            .await
+            .map_err(|e| fatal(format!("Failed to parse LLM response: {}", e)))?;
+        let truncated = chat_response.done_reason.as_deref() == Some("length");
+        let text = answer_text(&chat_response.message).map_err(fatal)?;
+        mark_truncated(text, truncated, schema.is_some()).map_err(fatal)
     } else {
         let chat_response = response
             .json::<ChatResponse>()
             .await
             .map_err(|e| fatal(format!("Failed to parse LLM response: {}", e)))?;
 
-        let content = chat_response
+        let choice = chat_response
             .choices
             .first()
-            .ok_or_else(|| fatal("No content in LLM response".to_string()))?
-            .message
-            .content
-            .trim();
-        Ok(content.to_string())
+            .ok_or_else(|| fatal("No content in LLM response".to_string()))?;
+        let truncated = choice.finish_reason.as_deref() == Some("length");
+        let text = answer_text(&choice.message).map_err(fatal)?;
+        mark_truncated(text, truncated, schema.is_some()).map_err(fatal)
     }
+}
+
+/// Context assumed when Ollama won't tell us the model's own limit.
+const OLLAMA_FALLBACK_CONTEXT: u32 = 8192;
+
+/// Output budget reserved when sizing Ollama's context, matching what
+/// `single_pass_threshold` leaves free.
+const OLLAMA_OUTPUT_TOKENS: u32 = 4096;
+
+/// Request body for Ollama's `/api/chat`, with a context big enough for this
+/// prompt and its answer, up to the model's limit.
+fn ollama_chat_body(
+    config: &LlmConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    schema: Option<ResponseSchema<'_>>,
+    model_context: u32,
+) -> serde_json::Value {
+    let prompt_tokens = crate::summary::processor::rough_token_count(system_prompt)
+        + crate::summary::processor::rough_token_count(user_prompt);
+    let num_ctx = crate::summary::summary_engine::client::pick_context_size(
+        prompt_tokens,
+        config.max_tokens.unwrap_or(OLLAMA_OUTPUT_TOKENS) as i32,
+        model_context,
+    );
+    let mut options = serde_json::json!({ "num_ctx": num_ctx });
+    if let Some(max_tokens) = config.max_tokens {
+        options["num_predict"] = max_tokens.into();
+    }
+    if let Some(temperature) = config.temperature {
+        options["temperature"] = temperature.into();
+    }
+    if let Some(top_p) = config.top_p {
+        options["top_p"] = top_p.into();
+    }
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt },
+        ],
+        "stream": false,
+        "options": options,
+    });
+    if let Some(schema) = schema {
+        body["format"] = schema.schema.clone();
+    }
+    body
+}
+
+fn answer_text(message: &MessageContent) -> Result<String, String> {
+    message
+        .content
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "The model returned an empty answer".to_string())
+}
+
+/// An answer that hit the output limit must not look finished: prose says so
+/// at the end, and structured output, which would be missing fields, fails.
+fn mark_truncated(text: String, truncated: bool, structured: bool) -> Result<String, String> {
+    if !truncated {
+        return Ok(text);
+    }
+    warn!("The model stopped at its output limit; the answer is incomplete");
+    if structured {
+        return Err("The model's answer was cut off at its output limit".to_string());
+    }
+    Ok(format!(
+        "{text}\n\n*This text is incomplete: the model reached its output limit.*"
+    ))
 }
 
 /// The OpenAI-style `response_format` for a structured call. Groq only gets
@@ -865,6 +970,52 @@ mod structured_request_tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap()["title"],
             "Q3 planning"
         );
+    }
+
+    #[test]
+    fn ollama_asks_for_a_context_that_fits_the_prompt() {
+        let config = LlmConfig {
+            provider: LLMProvider::Ollama,
+            model: "llama3.1:8b".into(),
+            api_key: String::new(),
+            ollama_endpoint: None,
+            custom_openai_endpoint: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            app_data_dir: None,
+        };
+        let schema = serde_json::json!({"type": "object"});
+        let transcript = "word ".repeat(8_000); // ~14k tokens
+        let body = ollama_chat_body(
+            &config,
+            "sys",
+            &transcript,
+            Some(ResponseSchema {
+                name: "x",
+                schema: &schema,
+            }),
+            131_072,
+        );
+        assert_eq!(body["options"]["num_ctx"], 32_768);
+        assert_eq!(body["format"], schema);
+        assert_eq!(body["stream"], false);
+        // Never more than the model has, nor more than a short prompt needs.
+        let capped = ollama_chat_body(&config, "sys", &transcript, None, 8_192);
+        assert_eq!(capped["options"]["num_ctx"], 8_192);
+        assert!(capped.get("format").is_none());
+        let short = ollama_chat_body(&config, "sys", "hi", None, 131_072);
+        assert_eq!(short["options"]["num_ctx"], 8_192);
+    }
+
+    #[test]
+    fn truncated_answers_never_look_complete() {
+        assert_eq!(mark_truncated("a".into(), false, true).unwrap(), "a");
+        assert!(mark_truncated("a".into(), true, false)
+            .unwrap()
+            .contains("incomplete"));
+        assert!(mark_truncated("{}".into(), true, true).is_err());
+        assert!(answer_text(&MessageContent { content: None }).is_err());
     }
 
     #[test]

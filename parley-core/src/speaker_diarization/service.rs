@@ -12,7 +12,7 @@ use crate::speaker_diarization::model::{
 };
 use crate::speaker_diarization::{
     current_diarizer, default_model_path, model::model_is_ready, model_download_url,
-    set_current_diarizer, Diarizer, SpeakerEmbedder, SpeakerProfileMatcher,
+    diarizer_for_meeting, set_current_diarizer, Diarizer, SpeakerEmbedder, SpeakerProfileMatcher,
     DEFAULT_CLUSTER_THRESHOLD, PROFILE_MATCH_THRESHOLD,
 };
 use anyhow::{anyhow, Result};
@@ -379,7 +379,7 @@ pub async fn refine_and_persist(
     pool: &SqlitePool,
     meeting_id: &str,
 ) -> Result<usize> {
-    let Some(diarizer) = current_diarizer() else {
+    let Some(diarizer) = diarizer_for_meeting(meeting_id) else {
         log::info!(
             "No diarizer available for meeting {} — skipping speaker refinement",
             meeting_id
@@ -758,11 +758,10 @@ pub async fn promote_speaker_to_profile_core(
         return Ok((Some(existing.id), renamed));
     }
 
-    // Try to grab the embeddings. They're reachable only when the diarizer
-    // that produced this meeting is still the in-memory singleton (a live
-    // recording or its just-finished retranscription). Older meetings
-    // degrade to rename-only.
-    let embeddings = current_diarizer()
+    // The embeddings are reachable only while the diarizer in memory is the
+    // one that produced this meeting. Any other meeting degrades to
+    // rename-only: its "Speaker 1" is somebody else.
+    let embeddings = diarizer_for_meeting(meeting_id)
         .map(|d| d.embeddings_for_label(old_label))
         .unwrap_or_default();
 
@@ -867,7 +866,7 @@ pub async fn merge_cluster_into_profile_core(
         .ok_or_else(|| format!("Profile not found: {}", profile_id))?;
 
     // Pull this label's embeddings if the diarizer is still reachable.
-    let cluster_embeddings = current_diarizer()
+    let cluster_embeddings = diarizer_for_meeting(meeting_id)
         .map(|d| d.embeddings_for_label(old_label))
         .unwrap_or_default();
 

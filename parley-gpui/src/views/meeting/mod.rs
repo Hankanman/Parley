@@ -130,6 +130,14 @@ enum SummaryPhase {
     Error(String),
 }
 
+/// Tell the user an action on this page failed, as a desktop notification.
+fn report_failure(message: &str, cx: &mut App) {
+    crate::notifications::maybe_notify(
+        cx,
+        crate::notifications::Kind::SystemError(message.to_string()),
+    );
+}
+
 pub struct MeetingView {
     meeting_id: Option<String>,
     /// Bumped on every `load()`; async completions compare it to the
@@ -713,10 +721,16 @@ impl MeetingView {
 
         let io = Io::global(cx);
         cx.spawn(async move |_this, cx| {
-            let _ = io
+            let saved = io
                 .spawn(async move { MeetingsRepository::update_meeting_title(&pool, &id, &new_title).await })
                 .await;
-            let _ = cx.update(|cx| shell::refresh_meetings(cx));
+            let _ = cx.update(|cx| {
+                if !matches!(saved, Ok(Ok(_))) {
+                    log::error!("Failed to save the meeting title: {saved:?}");
+                    report_failure("The new meeting title couldn't be saved.", cx);
+                }
+                shell::refresh_meetings(cx)
+            });
         })
         .detach();
     }
@@ -727,7 +741,7 @@ impl MeetingView {
             let this = this.clone();
             alert
                 .title("Delete meeting")
-                .description("This permanently deletes the meeting, its transcript, and its summary. This cannot be undone.")
+                .description("This permanently deletes the meeting, its transcript, and its summary. This cannot be undone. The audio stays in your recordings folder.")
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| this.delete(cx));
@@ -755,8 +769,10 @@ impl MeetingView {
                         shell::navigate(Route::Recording, cx);
                     }
                     Ok(Ok(false)) => log::warn!("Meeting already deleted"),
-                    Ok(Err(e)) => log::error!("Failed to delete meeting: {e}"),
-                    Err(e) => log::error!("Failed to delete meeting: {e}"),
+                    failed => {
+                        log::error!("Failed to delete meeting: {failed:?}");
+                        report_failure("The meeting couldn't be deleted.", cx);
+                    }
                 }
             });
         })
@@ -1042,6 +1058,7 @@ impl MeetingView {
                     }
                     _ => {
                         log::error!("meeting: failed to save edited summary");
+                        report_failure("Your summary changes couldn't be saved. They're still in the editor.", cx);
                     }
                 }
                 cx.notify();
@@ -1896,7 +1913,7 @@ impl MeetingView {
         let generation = self.generation;
         let segment_for_task = segment_id.clone();
         cx.spawn(async move |this, cx| {
-            let result: Result<(), String> = match io
+            let clip: Result<(Vec<i16>, u32, u16), String> = match io
                 .spawn(async move {
                     let bytes = parley_core::audio::clip::extract_clip_wav(
                         &pool,
@@ -1906,8 +1923,7 @@ impl MeetingView {
                         source.as_deref(),
                     )
                     .await?;
-                    let (samples, sample_rate, channels) = parley_core::audio::clip::parse_wav_pcm16(&bytes)?;
-                    parley_core::audio::playback::play_pcm_i16(&sink, samples, sample_rate, channels)
+                    parley_core::audio::clip::parse_wav_pcm16(&bytes)
                 })
                 .await
             {
@@ -1915,9 +1931,31 @@ impl MeetingView {
                 Err(e) => Err(format!("Clip playback task panicked: {e}")),
             };
 
+            // Stopped, replaced by another clip, or left the meeting?
+            let expected = segment_for_task.clone();
+            let wanted = move |this: &Self| {
+                this.generation == generation
+                    && this.loading_segment.as_deref() == Some(expected.as_str())
+            };
+            if !this.update(cx, |this, _| wanted(this)).unwrap_or(false) {
+                return;
+            }
+            let result = match clip {
+                Ok((samples, sample_rate, channels)) => io
+                    .spawn(async move {
+                        parley_core::audio::playback::play_pcm_i16(&sink, samples, sample_rate, channels)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Clip playback task panicked: {e}"))),
+                Err(e) => Err(e),
+            };
+
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation || this.loading_segment.as_deref() != Some(segment_for_task.as_str())
-                {
+                if !wanted(this) {
+                    // Stopped in the moment it took to start.
+                    if this.loading_segment.is_none() && this.playing_segment.is_none() {
+                        parley_core::audio::playback::stop();
+                    }
                     return;
                 }
                 this.loading_segment = None;
@@ -2149,6 +2187,7 @@ impl MeetingView {
             let result = io.spawn(async move { ActionItemsRepository::set_status(&pool, &id_for_task, next).await }).await;
             if !matches!(result, Ok(Ok(Some(_)))) {
                 let _ = this.update(cx, |this, cx| {
+                    notify(cx, Notification::error("Couldn't save the change to the action item"));
                     if this.generation == generation {
                         this.load_action_items(generation, cx);
                     }
@@ -2174,16 +2213,17 @@ impl MeetingView {
     }
 
     fn save_action_item_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.ai_editing_id.take() else {
-            return;
-        };
         let Some(pool) = AppServices::global(cx).pool() else {
             return;
         };
         let text = self.ai_edit_input.read(cx).value().trim().to_string();
+        // Nothing to save: stay in the editor, Cancel is right there.
         if text.is_empty() {
             return;
         }
+        let Some(id) = self.ai_editing_id.take() else {
+            return;
+        };
         if let Some(item) = self.action_items.iter_mut().find(|i| i.id == id) {
             item.text = text.clone();
         }
@@ -2195,6 +2235,7 @@ impl MeetingView {
             let result = io.spawn(async move { ActionItemsRepository::update(&pool, &id, Some(&text), None, None).await }).await;
             if !matches!(result, Ok(Ok(Some(_)))) {
                 let _ = this.update(cx, |this, cx| {
+                    notify(cx, Notification::error("Couldn't save the change to the action item"));
                     if this.generation == generation {
                         this.load_action_items(generation, cx);
                     }
@@ -2217,6 +2258,7 @@ impl MeetingView {
             let result = io.spawn(async move { ActionItemsRepository::delete(&pool, &id).await }).await;
             if !matches!(result, Ok(Ok(true))) {
                 let _ = this.update(cx, |this, cx| {
+                    notify(cx, Notification::error("Couldn't save the change to the action item"));
                     if this.generation == generation {
                         this.load_action_items(generation, cx);
                     }

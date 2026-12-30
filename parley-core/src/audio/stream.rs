@@ -16,7 +16,7 @@ use super::pw::{
     CaptureTarget, PwCaptureStream, PwDevice, PwDeviceKind, PwStreamEvent, CAPTURE_CHANNELS,
     CAPTURE_RATE,
 };
-use super::recording_state::{AudioError, DeviceType, RecordingState};
+use super::recording_state::{DeviceType, RecordingState};
 
 /// Translate a selected device into a PipeWire capture target.
 pub fn capture_target_for(device_id: &str, device_type: DeviceType) -> CaptureTarget {
@@ -155,7 +155,7 @@ impl AudioStream {
                             device_type, device_name_for_cb, msg
                         );
                         active_for_cb.store(false, Ordering::SeqCst);
-                        event_state.report_error(AudioError::StreamFailed);
+                        event_state.report_source_lost(device_type);
                     }
                     PwStreamEvent::Disconnected => {
                         warn!(
@@ -163,7 +163,7 @@ impl AudioStream {
                             device_type, device_name_for_cb
                         );
                         active_for_cb.store(false, Ordering::SeqCst);
-                        event_state.report_error(AudioError::DeviceDisconnected);
+                        event_state.report_source_lost(device_type);
                     }
                     PwStreamEvent::Ended => {
                         active_for_cb.store(false, Ordering::SeqCst);
@@ -291,6 +291,9 @@ impl AudioStreamManager {
             Some(Err(e)) => {
                 // Don't fail the whole recording if only system audio fails.
                 error!("⚠️ Failed to create system audio stream: {}", e);
+                if self.microphone_stream.is_some() {
+                    self.state.report_source_lost(DeviceType::System);
+                }
             }
             None => info!("ℹ️ No system device specified, skipping system audio stream"),
         }
